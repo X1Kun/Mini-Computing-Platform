@@ -2,64 +2,64 @@
 set -euo pipefail
 
 source "$(dirname -- "${BASH_SOURCE[0]}")/common.sh"
-require_commands docker kind kubectl jq
 
-resolve_gpu_nodes
-nodes=$(kube get nodes "$NODE_A" "$NODE_B" -o json)
-if ! nodes_have_expected_gpu <<< "$nodes"; then
-  printf 'Workers must be Ready with %s and %s allocatable GPUs. Run up.sh first.\n' "$GPU_A" "$GPU_B" >&2
-  show_gpu_nodes <<< "$nodes" >&2
-  exit 1
-fi
-kube wait --for=jsonpath='{.status.phase}'=Active "namespace/$TASK_NAMESPACE" --timeout=10s
-
-job_template=$(task_kube create --dry-run=client -f "$ROOT_DIR/config/kind/gpu-job.yaml" -o json)
-worker_image=$(jq -er '.spec.template.spec.containers[] | select(.name == "worker") | .image' <<< "$job_template")
-docker_driver_status=$(docker info --format '{{json .DriverStatus}}')
-if jq -e 'any(.[]?; . == ["driver-type", "io.containerd.snapshotter.v1"])' >/dev/null <<< "$docker_driver_status"; then
-  worker_platform=$(jq -er '
-    [.items[].status.nodeInfo | .operatingSystem + "/" + .architecture] | unique
-    | if length == 1 then .[0] else error("Expected both kind workers to use the same platform") end
-  ' <<< "$nodes")
-  cached_platform=$(docker image inspect --format '{{.Os}}/{{.Architecture}}' "$worker_image" 2>/dev/null) || cached_platform=''
-  if [[ $cached_platform != "$worker_platform" ]]; then
-    docker pull --platform "$worker_platform" "$worker_image"
+verify_cluster() {
+  local nodes=$1
+  if ! nodes_have_expected_gpu <<< "$nodes"; then
+    printf 'Workers must be Ready with %s and %s allocatable GPUs. Run up.sh first.\n' "$GPU_A" "$GPU_B" >&2
+    show_gpu_nodes <<< "$nodes" >&2
+    return 1
   fi
-  # Export a single platform so kind does not try to import missing layers for other platforms.
-  (
-    archive=$(mktemp)
-    trap 'rm -f -- "$archive"' EXIT
-    docker image save --platform "$worker_platform" --output "$archive" "$worker_image"
-    kind load image-archive "$archive" --name "$CLUSTER_NAME" --nodes "$NODE_A,$NODE_B"
-  )
-else
-  if ! docker image inspect "$worker_image" >/dev/null 2>&1; then
-    docker pull "$worker_image"
+  kube wait --for=jsonpath='{.status.phase}'=Active "namespace/$TASK_NAMESPACE" --timeout=10s
+}
+
+load_worker_image() {
+  local nodes=$1 job_template=$2
+  local worker_image docker_driver_status worker_platform cached_platform
+
+  worker_image=$(jq -er '.spec.template.spec.containers[] | select(.name == "worker") | .image' <<< "$job_template")
+  docker_driver_status=$(docker info --format '{{json .DriverStatus}}')
+  if jq -e 'any(.[]?; . == ["driver-type", "io.containerd.snapshotter.v1"])' >/dev/null <<< "$docker_driver_status"; then
+    worker_platform=$(jq -er '
+      [.items[].status.nodeInfo | .operatingSystem + "/" + .architecture] | unique
+      | if length == 1 then .[0] else error("Expected both kind workers to use the same platform") end
+    ' <<< "$nodes")
+    cached_platform=$(docker image inspect --format '{{.Os}}/{{.Architecture}}' "$worker_image" 2>/dev/null) || cached_platform=''
+    if [[ $cached_platform != "$worker_platform" ]]; then
+      docker pull --platform "$worker_platform" "$worker_image"
+    fi
+    # Export a single platform so kind does not try to import missing layers for other platforms.
+    (
+      archive=$(mktemp)
+      trap 'rm -f -- "$archive"' EXIT
+      docker image save --platform "$worker_platform" --output "$archive" "$worker_image"
+      kind load image-archive "$archive" --name "$CLUSTER_NAME" --nodes "$NODE_A,$NODE_B"
+    )
+  else
+    if ! docker image inspect "$worker_image" >/dev/null 2>&1; then
+      docker pull "$worker_image"
+    fi
+    kind load docker-image --name "$CLUSTER_NAME" --nodes "$NODE_A,$NODE_B" "$worker_image"
   fi
-  kind load docker-image --name "$CLUSTER_NAME" --nodes "$NODE_A,$NODE_B" "$worker_image"
-fi
+}
 
-# Other workloads may have requests in any namespace, even if they have not been scheduled yet.
-pods=$(kube get pods --all-namespaces -o json)
-gpu_pods=$(jq -r --arg resource "$GPU_RESOURCE" '
-  .items[]
-  | select(.status.phase != "Succeeded" and .status.phase != "Failed")
-  | select(any((.spec.containers[]?, .spec.initContainers[]?);
-      (.resources.requests[$resource] // .resources.limits[$resource] // "0") != "0"))
-  | "\(.metadata.namespace)/\(.metadata.name)"
-' <<< "$pods")
-if [[ -n $gpu_pods ]]; then
-  printf 'Smoke test requires idle simulated GPUs. Active or waiting GPU Pods:\n%s\n' "$gpu_pods" >&2
-  exit 1
-fi
+require_idle_gpus() {
+  local pods gpu_pods
 
-run_id="gpu-smoke-$(date +%s)-$$-$RANDOM"
-run_label=demo.example.com/smoke-run
-selector="$run_label=$run_id"
-job_a="$run_id-4"
-job_b="$run_id-2"
-job_waiting="$run_id-1"
-job_a_uid='' job_b_uid='' job_waiting_uid='' waiting_pod_uid=''
+  # Other workloads may have requests in any namespace, even before scheduling.
+  pods=$(kube get pods --all-namespaces -o json)
+  gpu_pods=$(jq -r --arg resource "$GPU_RESOURCE" '
+    .items[]
+    | select(.status.phase != "Succeeded" and .status.phase != "Failed")
+    | select(any((.spec.containers[]?, .spec.initContainers[]?);
+        (.resources.requests[$resource] // .resources.limits[$resource] // "0") != "0"))
+    | "\(.metadata.namespace)/\(.metadata.name)"
+  ' <<< "$pods")
+  if [[ -n $gpu_pods ]]; then
+    printf 'Smoke test requires idle simulated GPUs. Active or waiting GPU Pods:\n%s\n' "$gpu_pods" >&2
+    return 1
+  fi
+}
 
 cleanup() {
   local status=$?
@@ -108,6 +108,22 @@ wait_for_pods() {
   printf 'Timed out after %ss while %s.\n' "$timeout" "$stage" >&2
   return 1
 }
+
+require_commands docker kind kubectl jq
+resolve_gpu_nodes
+nodes=$(kube get nodes "$NODE_A" "$NODE_B" -o json)
+verify_cluster "$nodes"
+job_template=$(task_kube create --dry-run=client -f "$ROOT_DIR/config/kind/gpu-job.yaml" -o json)
+load_worker_image "$nodes" "$job_template"
+require_idle_gpus
+
+run_id="gpu-smoke-$(date +%s)-$$-$RANDOM"
+run_label=demo.example.com/smoke-run
+selector="$run_label=$run_id"
+job_a="$run_id-4"
+job_b="$run_id-2"
+job_waiting="$run_id-1"
+job_a_uid='' job_b_uid='' job_waiting_uid='' waiting_pod_uid=''
 
 stage='starting the 4-GPU worker on node-a'
 trap cleanup EXIT

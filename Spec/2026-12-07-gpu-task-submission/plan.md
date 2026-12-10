@@ -11,7 +11,7 @@ cmd/api/main.go                      # Go API entry point and dependency wiring
 internal/httpapi/                    # HTTP handlers and response mapping
 internal/task/                       # Task state, acceptance, and reconciliation
 internal/store/                      # SQLite transactions and queries
-internal/store/migrations/           # Versioned SQL schema and indexes
+internal/store/schema.sql           # SQLite schema and indexes
 internal/kube/                       # client-go access and typed Job construction
 web/src/                             # React form, task list, and API client
 tests/integration/gpu_tasks_test.go  # API-driven checks against real kind
@@ -24,7 +24,7 @@ Keep `up.sh`, `down.sh`, and the cluster-only `smoke.sh` in `scripts/kind/`, wit
 
 ## Host configuration and storage
 
-1. Add a host-run Go API with configuration for the SQLite path, kubeconfig context, task namespace, actual worker Node names, expected capacities, GPU resource name, Job template path, worker image, and simulation duration. Document how to find the actual Node names from the labels created by kind. Use `data/tasks.db`, `mini-ai-tasks`, `demo.example.com/gpu`, capacities 4 and 2, and a positive integer duration defaulting to 60 seconds for local development.
+1. Add a host-run Go API with configuration for the SQLite path, kubeconfig context, task namespace, actual worker Node names, expected capacities, GPU resource name, Job template path, worker image, and simulation duration. Document how to find the actual Node names from the labels created by kind. Use `data/tasks.db`, `mini-ai-tasks`, `demo.example.com/gpu`, capacities 4 and 2, and a positive integer duration defaulting to 30 seconds for local development.
 2. Add a versioned SQLite schema for task records and the namespace binding. Generate a lowercase UUID for `task_id` when inserting a new task. Store the case-sensitive idempotency key in the demo scope, the fingerprint of the normalized name and GPU count, the Job namespace and stable name, the selected simulation duration, and the execution and result fields from the design. Enforce uniqueness for the scoped key and the namespace plus Job name. Configure WAL, `synchronous=FULL`, and `busy_timeout=5000` milliseconds as specified in the design.
 3. Implement task acceptance in a short `BEGIN IMMEDIATE` transaction on a single database connection. Validate and normalize inputs before writing. Treat the commit as the acceptance point. Retry the whole transaction within the request budget on transient `SQLITE_BUSY`. Put Kubernetes reads and writes outside SQLite transactions.
 4. Verify the namespace and expected Node capacities before first binding. Store the namespace UID on successful verification and guard subsequent cluster operations using that binding. Follow the design's distinct behavior for a temporary outage, a first unverified start, and a UID mismatch. Scope the API identity to the required Namespace and Node reads and Job and Pod access. The existing kind bootstrap continues to advertise node GPU capacity.

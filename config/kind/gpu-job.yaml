@@ -18,7 +18,7 @@ spec:
           workingDir: /tmp
           env:
             - name: SIM_DURATION_SECONDS
-              value: "60"
+              value: "30"
           command: ["sh", "-c"]
           args:
             - |

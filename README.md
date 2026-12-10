@@ -1,6 +1,6 @@
 # Mini AI Computing Platform
 
-本地开发集群使用 kind、Kubernetes Job 和默认调度器。`node-a` 提供 4 张、`node-b` 提供 2 张模拟 GPU。每个 Job 的单个 Pod 申请任务所需的全部 `demo.example.com/gpu`，两台 worker 都放不下时由 Kubernetes 排队。示例 worker 用定时退出模拟任务完成。后续平台架构见 [design.md](design.md)。
+本地集群使用 kind、Kubernetes Job 和默认调度器。`node-a` 提供 4 张、`node-b` 提供 2 张模拟 GPU。每个 Job 的单个 Pod 申请任务所需的全部 `demo.example.com/gpu`，两台 worker 都放不下时由 Kubernetes 排队。示例 worker 用定时退出模拟任务完成。平台架构见 [design.md](design.md)。
 
 ## 本地集群
 
@@ -14,13 +14,21 @@
 ./scripts/kind/down.sh
 ```
 
-`up.sh` 创建或复用 `mini-ai`，登记模拟 GPU，并打印逻辑节点名、实际 Node 名、`Ready`、`capacity` 和 `allocatable`。任务命名空间为 `mini-ai-tasks`，Kubernetes 上下文为 `kind-mini-ai`。kind 创建或导出 kubeconfig 时会将该上下文设为当前上下文。可以重复执行 `up.sh`，也可以在 `down.sh` 删除集群后用同一命令重建。
+| 文件 | 职责 |
+| --- | --- |
+| [`up.sh`](scripts/kind/up.sh) | 创建或复用 `mini-ai`，准备命名空间，登记模拟 GPU，等待节点报告容量。 |
+| [`smoke.sh`](scripts/kind/smoke.sh) | 检查环境，加载 worker 镜像，执行 4/2/1 卡调度测试，清理本次测试的 Job。 |
+| [`down.sh`](scripts/kind/down.sh) | 删除 `mini-ai` 本地集群，供下次重新创建。 |
+| [`common.sh`](scripts/kind/common.sh) | 提供集群参数、`kubectl` 调用封装、节点发现和容量校验。 |
+| [`jq/`](scripts/kind/jq/) | 存放节点拓扑和测试 Pod 状态的 JSON 过滤器，由 Shell 脚本调用。 |
 
-在模拟 GPU 空闲时运行 `smoke.sh`。脚本先加载 worker 镜像，再依次启动 4 卡和 2 卡 Job，确认 1 卡 Pod 处于 `Unschedulable`。4 卡 Job 自然完成后，同一个 1 卡 Pod 应在 A 启动，此时 2 卡 worker 仍在 B 运行。测试使用独立的 Job 名，结束时清理本次创建的 Job 和 Pod。完整运行通常需要约两分钟。使用 Docker containerd 镜像存储时，脚本按 worker 平台导出镜像再导入 kind，需要支持 `docker image save --platform` 的 Docker 客户端及 Docker API `1.48` 或更高版本。
+任务命名空间为 `mini-ai-tasks`，Kubernetes 上下文为 `kind-mini-ai`。kind 创建或导出 kubeconfig 时会将该上下文设为当前上下文。`up.sh` 可重复执行，并打印逻辑节点名、实际 Node 名、`Ready`、`capacity` 和 `allocatable`。
+
+在模拟 GPU 空闲时运行 `smoke.sh`。4 卡和 2 卡任务占满节点后，1 卡 Pod 应处于 `Unschedulable`。4 卡 Job 自然完成后，同一个 1 卡 Pod 应在 A 启动，此时 2 卡 worker 仍在 B 运行。完整运行通常需要约两分钟。使用 Docker containerd 镜像存储时，脚本按 worker 平台导出镜像再导入 kind，需要支持 `docker image save --platform` 的 Docker 客户端及 Docker API `1.48` 或更高版本。
 
 ## 单独运行 4 卡 Job
 
-先运行 `up.sh`，再提交 Job。默认运行 60 秒。示例通过 `kubectl set env --local` 在创建前将 `SIM_DURATION_SECONDS` 设置为 20 秒。
+先运行 `up.sh`，再提交 Job。默认运行 30 秒。示例通过 `kubectl set env --local` 在创建前将 `SIM_DURATION_SECONDS` 设置为 20 秒。
 
 ```bash
 kubectl --context kind-mini-ai -n mini-ai-tasks set env --local \
@@ -34,3 +42,95 @@ kubectl --context kind-mini-ai -n mini-ai-tasks delete job gpu-task-demo --casca
 ```
 
 独立运行时，节点会在镜像缺失时拉取 `busybox:1.36`。使用经典 Docker 镜像存储时，也可以通过 `docker pull busybox:1.36` 和 `kind load docker-image --name mini-ai busybox:1.36` 提前加载。若 Job 一直等待，用 `kubectl --context kind-mini-ai -n mini-ai-tasks describe pods -l batch.kubernetes.io/job-name=gpu-task-demo` 查看 Pod 条件和事件。未绑定的 Pod 应先检查 `PodScheduled` 和节点剩余容量。已绑定的 Pod 应查看 `worker` 的容器状态和镜像拉取事件。
+
+## 启动 API 和网页
+
+Go API 和 React 都在宿主机运行。API 通过 `client-go` 创建 Job 和读取执行状态，SQLite 持久化任务、幂等键和终态。数据库默认位于 `data/tasks.db`，它及 WAL 文件应保留在宿主机的同一个本地目录。新库由 [`schema.sql`](internal/store/schema.sql) 一次建成，已有版本 3 的开发库可继续使用。早期版本 1 或 2 的开发库请用 `-db` 指定一个新路径。
+
+应用需要 Go 1.22 或以上、启用 CGO 的 C 编译器，以及符合 Vite 要求的 Node.js `^20.19.0 || >=22.12.0`。已验证 Go `1.25.11`、Node.js `20.20.2`、npm `10.8.2`，kind 和 Kubernetes 版本见上文。
+
+在仓库根目录启动 kind，然后在第一个终端启动 API。
+
+```bash
+./scripts/kind/up.sh
+go run ./cmd/api
+```
+
+在第二个终端启动页面，再打开 [http://127.0.0.1:5173](http://127.0.0.1:5173)。
+
+```bash
+npm --prefix web ci
+npm --prefix web run dev
+```
+
+API 默认监听 `127.0.0.1:8080`，Vite 将 `/api` 代理到该地址。用 `go run ./cmd/api -help` 查看参数。默认集群上下文和命名空间为 `kind-mini-ai` 和 `mini-ai-tasks`，新任务的模拟计算时长为 30 秒，从 worker 启动时计时。只试单个任务时，可用 `go run ./cmd/api -duration 15` 缩到 15 秒。若用 `-listen` 改端口，同时将 `MINI_AI_API_URL` 指向新的 API 地址。用以下命令确认两个 worker 的实际名称，并按需传入 `-node-a`、`-node-b`。
+
+```bash
+kubectl --context kind-mini-ai get nodes -L demo.example.com/gpu-node
+```
+
+### 使用受限账号
+
+默认 kind kubeconfig 可用于本地快速启动。需要用最小权限运行宿主机 API 时，应用 RBAC 并生成一个只含任务账号的临时 kubeconfig。以下命令使用默认命名空间和节点名称。自定义名称时同步调整 RBAC 中的命名空间和 `resourceNames`。
+
+```bash
+kubectl --context kind-mini-ai apply -f config/kind/api-rbac.yaml
+
+api_config_dir=$(mktemp -d)
+trap 'rm -f -- "$api_config_dir/token" "$api_config_dir/kubeconfig"; rmdir -- "$api_config_dir"' EXIT
+kubectl --context kind-mini-ai -n mini-ai-tasks create token mini-ai-api --duration=1h > "$api_config_dir/token"
+kubectl --context kind-mini-ai config view --raw --minify --flatten -o json |
+  jq --rawfile token "$api_config_dir/token" '{
+    apiVersion: "v1", kind: "Config", clusters: .clusters,
+    users: [{name: "mini-ai-api", user: {token: ($token | rtrimstr("\n"))}}],
+    contexts: [{name: "mini-ai-api", context: {
+      cluster: .clusters[0].name, user: "mini-ai-api", namespace: "mini-ai-tasks"
+    }}],
+    "current-context": "mini-ai-api"
+  }' > "$api_config_dir/kubeconfig"
+KUBECONFIG="$api_config_dir/kubeconfig" go run ./cmd/api -context mini-ai-api
+```
+
+### 提交和查询
+
+```bash
+curl -i http://127.0.0.1:8080/api/tasks \
+  -H 'Content-Type: application/json' \
+  -H 'Idempotency-Key: demo-four-001' \
+  -d '{"name":"4 卡演示","gpu_count":4}'
+
+curl -sS http://127.0.0.1:8080/api/overview | jq
+```
+
+新任务收到 `201` 时，Job 已确认或任务已有终态。例如，在默认 kind 集群申请 6 卡会保留一条「无法执行」的记录，因为最大的单节点只有 4 卡。这条任务不会创建 Job。容量范围内的任务遇到 GPU 暂时被占满时，由 Kubernetes 排队。
+
+收到 `202` 时，任务已落库并等待对账，可用响应中的 `task_id` 在概览中定位任务。网络超时或收到 `502`、`503`、`504` 时，沿用原键和原参数。任务名称可以重复，提交不同任务时使用不同的键。
+
+Go 后台以两秒为周期对账，页面以两秒为周期读取概览，并在提交受理后立即刷新。worker 退出后，API 用 `phase=FINISHING` 表示等待 Job 确认结果，页面继续显示「进行中」。节点占用显示平台 Pod 的 GPU 请求数，采集失败时会标出过期或未知。
+
+API 重启时沿用原数据库和命名空间，未终态任务会继续对账。若检测到命名空间 UID 变化，API 会记录不匹配并暂停受理新任务，重启后仍会保持暂停，直到再次验证原 UID。旧库仍可查历史，新集群请用 `-db data/new-cluster.db` 开一份库。保留平台创建的终态 Job，直到专用集群退役。
+
+## 验证应用和清理
+
+先让模拟 GPU 空闲。在仓库根目录执行以下命令。冒烟测试会把示例 worker 镜像加载到 kind。应用集成测试通过 HTTP 提交 4、2、1 卡任务，核对 SQLite、Job、Pod UID 和节点卡数，并在结束时移除本次生成的测试命名空间。
+
+```bash
+go test -race ./...
+go vet ./...
+npm --prefix web test
+npm --prefix web run build
+./scripts/kind/smoke.sh
+go test -tags=integration -count=1 -v ./tests/integration
+```
+
+页面可用同一个 4、2、1 流程手工验证。等 4 卡任务在 A 上运行约十秒后提交 2 卡任务，等它在 B 上运行后马上提交 1 卡任务。等 4 卡任务自然完成，观察 1 卡任务到 A 启动和节点占用变化。
+
+浏览器验收额外验证了首次 `202` 响应丢失的情况。页面用原键和参数重试，待提交任务出现在列表中。恢复 Job 访问权限后，同一任务进入运行并自然完成，SQLite、概览与 Kubernetes Job 的任务 ID 一致。
+
+停止两个宿主机进程后，可用 `./scripts/kind/down.sh` 移除本地 kind 集群。SQLite 文件会留在宿主机供后续查询。
+
+## 当前里程碑
+
+应用支持提交、查询、自然完成和单实例重启恢复。手动完成、取消、跨实例故障验收与 worker 节点故障实验见 [开发阶段](design.md#6-开发阶段)。
+
+Codex 协助梳理 Spec、实现 API 和页面，并编写了真实 SQLite 与 kind 验收测试。复查时发现 `client-go` 自带的重试可能让一次已持久化的创建尝试包含多个写请求。Job 创建显式禁用该重试，由对账负责重新查询和发起下一次尝试。测试覆盖该行为，以及受理时序、丢失确认、同键重放和终态恢复。
