@@ -4,9 +4,14 @@
 
 Read [task.md](task.md) for requirements and [design.md](design.md) for implementation decisions. The first release focuses on concurrency and recovery (A) and Kubernetes execution (C). React calls the Go API. The Go `manager` records tasks in SQLite and manages Kubernetes Jobs. `kube-scheduler` allocates GPUs.
 
+## Project Skills
+
+- Read [aisphere-specs](.agents/skills/aisphere-specs/SKILL.md) before drafting or revising a feature Spec.
+- Read [aisphere-development](.agents/skills/aisphere-development/SKILL.md) before implementation or review work involving code placement, API behavior, tests, or kind scripts.
+
 ## Local Development
 
-Run React and Go on the host. Keep SQLite on local persistent storage and use kind with two workers that advertise simulated GPUs. This checkout currently contains design documents. Record exact startup and test commands in `README.md` as implementation lands.
+Run React and Go on the host. Keep SQLite on local persistent storage and use kind with two workers that advertise simulated GPUs. Record exact startup and test commands in `README.md` as implementation lands.
 
 ## Coding and Testing
 
