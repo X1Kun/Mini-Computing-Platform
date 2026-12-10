@@ -63,9 +63,9 @@ flowchart TD
 
 ### 4.2 提交、排队与重复请求
 
-1. API 校验 `name`、`gpu_count` 和必填的 `Idempotency-Key`。名称只去掉首尾空白，保留大小写和内部空白，处理后不能为空。GPU 数须为 1–4 的整数，上限由部署配置中的最大单节点容量决定。启动时核对 Node 的 `status.allocatable`，提交时用配置校验请求，当前余量和节点选择由 `kube-scheduler` 根据 Pod 请求判断。幂等键允许 1–128 个 ASCII 字符，匹配 `^[A-Za-z0-9._-]{1,128}$`。
-2. `manager` 先在短事务里保存任务、幂等键、稳定的 Job 名、GPU 数和模拟时长。新记录为 `QUEUED`，`phase=SUBMITTING`。同键同参数返回原任务，同键不同参数返回 `409/IDEMPOTENCY_KEY_CONFLICT`。受理点是 SQLite 提交，HTTP 响应按 4.5 节区分。
-3. 提交事务之后，`manager` 通过 API Server 创建 Job。每个 Pod 一次申请整个任务所需的 GPU。`completions: 1`、`parallelism: 1` 表示需要一次成功执行、目标并发为一。首版 `backoffLimit: 0`，执行失败会体现在终态。
+1. API 校验 `name`、`gpu_count` 和必填的 `Idempotency-Key`。名称只去掉首尾空白，保留大小写和内部空白，处理后不能为空，允许不同任务重名。GPU 数须为正整数。幂等键允许 1–128 个 ASCII 字符，匹配 `^[A-Za-z0-9._-]{1,128}$`。
+2. `manager` 在短事务里保存任务、幂等键、稳定的 Job 名、GPU 数和模拟时长。超过配置的最大单节点容量时，直接写入 `FAILED/GPU_REQUEST_EXCEEDS_CAPACITY` 和结束时间，页面显示「无法执行」。容量范围内的新记录为 `QUEUED/SUBMITTING`。同键同参数返回原任务，同键不同参数返回 `409/IDEMPOTENCY_KEY_CONFLICT`。受理点是 SQLite 提交，HTTP 响应按 4.5 节区分。
+3. 提交事务之后，`manager` 为容量范围内的任务通过 API Server 创建 Job。每个 Pod 一次申请整个任务所需的 GPU，当前余量和节点选择由 `kube-scheduler` 判断。`completions: 1`、`parallelism: 1` 表示需要一次成功执行、目标并发为一。首版 `backoffLimit: 0`，执行失败会体现在终态。
 
 **Job 命名。** 建档时生成小写 UUID 作为 `task_id`，将 `task-<task_id>` 和命名空间一起落库。同键重放读取原任务及其 Job 名。SQLite 对 `(幂等作用域, 幂等键)` 和 `(命名空间, Job 名)` 分别设置唯一约束，幂等键保留原字符与大小写。平台 Job 用注解保存 `task_id`，首次确认时记录 Job UID。若同名 Job 的任务注解不符，或与已记录的 Job UID 不符，保留任务并报告 `JOB_NAME_CONFLICT`，暂停对此对象的写入。 [Kubernetes 对象名称和 UID](https://kubernetes.io/docs/concepts/overview/working-with-objects/names/)
 
@@ -112,7 +112,7 @@ SQLite 的唯一约束防止两个实例为同一幂等键重复建档。Kuberne
 | Job 的 `Complete=True` 或 `Failed=True`，且未接受取消 | 分别为 `COMPLETED` 或 `FAILED`。 |
 | 已接受取消 | `phase=CANCELING`，保留上次观察到的任务状态。满足下方取消确认条件后归档为 `CANCELED`。 |
 
-**自动完成。** worker 启动后按 `SIM_DURATION_SECONDS` 运行，默认 60 秒。该值由服务端配置并作为正整秒写入 Job，从容器启动时开始计时。到时 worker 以退出码 0 结束，Kubernetes Job controller 将 Job 标记为 `Complete`。若取消意图尚未生效，`manager` 将 `COMPLETED` 归档到 SQLite，前端通过概览查询获得结果。
+**自动完成。** worker 启动后按 `SIM_DURATION_SECONDS` 运行，默认 30 秒。该值由服务端配置并作为正整秒写入 Job，从容器启动时开始计时。到时 worker 以退出码 0 结束，Kubernetes Job controller 将 Job 标记为 `Complete`。若取消意图尚未生效，`manager` 将 `COMPLETED` 归档到 SQLite，前端通过概览查询获得结果。
 
 **手动提前完成。** 对应页面的“完成”按钮。`manager` 确认任务尚未接受取消、worker 正在运行，再通过 `pods/exec` 执行固定命令 `touch /tmp/complete`。worker 收到标记后以退出码 0 结束，接口返回 `202`，页面以 Job 的 `Complete` 为准。若 `exec` 因容器刚退出返回 `NotFound` 或 `container not running`，重新读取任务、Job 和 Pod。已完成返回 `200`，Pod 已正常退出、Job 仍在确认时返回 `202`，与取消或失败冲突时返回 `409`。暂时无法核实时返回可重试错误。 [Kubernetes 容器命令执行](https://kubernetes.io/docs/reference/kubectl/generated/kubectl_exec/)
 
@@ -134,7 +134,7 @@ SQLite 的唯一约束防止两个实例为同一幂等键重复建档。Kuberne
 
 | 提交结果 | `POST /api/tasks` 响应与客户端行为 |
 | --- | --- |
-| 新任务已落库，且已有终态，或已确认 Job 且尚未进入取消流程 | `201`，返回任务 ID 与当前状态。若已归档为 `FAILED/JOB_REJECTED`，返回拒绝原因。 |
+| 新任务已落库，且已有终态，或已确认 Job 且尚未进入取消流程 | `201`，返回任务 ID 与当前状态。超过单节点容量或首次创建被明确拒绝时，也返回已保存的任务和失败原因。 |
 | 新任务已落库，尚待确认 Job 或已经进入取消流程 | `202`，返回任务 ID 和当前阶段。API Server 超时或暂时不可达时，未取消的任务保持 `SUBMITTING`，后台继续对账。 |
 | SQLite 提交未成功，或当前无法确认是否已提交、读取不到原任务 | `503`，客户端退避后使用原幂等键和原参数重试。 |
 | 同键同参数的重放 | 原任务处于 `SUBMITTING` 或 `CANCELING` 时返回 `202`，其他状态返回 `200`，均附原任务。 |
@@ -148,7 +148,7 @@ SQLite 的唯一约束防止两个实例为同一幂等键重复建档。Kuberne
 
 ### 4.6 Job 示例
 
-以下 4 卡 Job 在 kind 上运行 60 秒后自动完成，也能收到手动信号提前完成。配置健康时只能调度到有 4 张模拟卡的 `node-a`。平台提交时使用 `task-<task_id>` 作为 Job 名，把任务命名空间和 `task_id` 注解写入对象，并将 GPU 请求和限制设置成用户申请值。
+以下 4 卡 Job 在 kind 上运行 30 秒后自动完成，也能收到手动信号提前完成。配置健康时只能调度到有 4 张模拟卡的 `node-a`。平台提交时使用 `task-<task_id>` 作为 Job 名，把任务命名空间和 `task_id` 注解写入对象，并将 GPU 请求和限制设置成用户申请值。
 
 ```yaml
 apiVersion: batch/v1
@@ -175,7 +175,7 @@ spec:
           workingDir: /tmp
           env:
             - name: SIM_DURATION_SECONDS
-              value: "60"
+              value: "30"
           command: ["sh", "-c"]
           args:
             - |
