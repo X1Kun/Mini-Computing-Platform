@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict'
 import test from 'node:test'
-import { submitTask } from './api.js'
+import { changeTask, submitTask } from './api.js'
 
 const submission = {
   key: 'retry-original',
@@ -33,4 +33,19 @@ test('an explicit business rejection ends the submission attempt', async (t) => 
     message: 'GPU count is invalid',
     retryable: false,
   })
+})
+
+test('task actions use the task URL and retain business error details', async (t) => {
+  const fetch = t.mock.method(globalThis, 'fetch', async () => Response.json({
+    error: { code: 'TASK_STATE_CONFLICT', message: 'Task is already canceled', retryable: false },
+  }, { status: 409 }))
+
+  await assert.rejects(changeTask('task/id', 'complete'), {
+    code: 'TASK_STATE_CONFLICT',
+    message: 'Task is already canceled',
+    retryable: false,
+  })
+  const [path, options] = fetch.mock.calls[0].arguments
+  assert.equal(path, '/api/tasks/task%2Fid/complete')
+  assert.equal(options.method, 'POST')
 })

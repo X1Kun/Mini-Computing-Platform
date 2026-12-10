@@ -1,4 +1,4 @@
-CREATE TABLE cluster_binding (
+CREATE TABLE IF NOT EXISTS cluster_binding (
   singleton INTEGER PRIMARY KEY CHECK (singleton = 1),
   namespace TEXT NOT NULL,
   uid TEXT NOT NULL,
@@ -18,13 +18,14 @@ CREATE TABLE tasks (
   job_uid TEXT NOT NULL DEFAULT '',
   job_confirmed_at TEXT,
   create_attempted INTEGER NOT NULL DEFAULT 0 CHECK (create_attempted IN (0, 1)),
-  status TEXT NOT NULL CHECK (status IN ('QUEUED', 'RUNNING', 'COMPLETED', 'FAILED')),
-  phase TEXT NOT NULL DEFAULT '' CHECK (phase IN ('', 'SUBMITTING', 'STARTING', 'FINISHING')),
+  status TEXT NOT NULL CHECK (status IN ('QUEUED', 'RUNNING', 'COMPLETED', 'CANCELED', 'FAILED')),
+  phase TEXT NOT NULL DEFAULT '' CHECK (phase IN ('', 'SUBMITTING', 'STARTING', 'FINISHING', 'CANCELING')),
   reason TEXT NOT NULL DEFAULT '',
   message TEXT NOT NULL DEFAULT '',
   node TEXT NOT NULL DEFAULT '',
   submitted_at TEXT NOT NULL,
   started_at TEXT,
+  cancel_requested_at TEXT,
   finished_at TEXT,
   observed_at TEXT,
   exit_code INTEGER,

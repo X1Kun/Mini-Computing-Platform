@@ -14,6 +14,8 @@ import (
 
 type Manager interface {
 	Submit(context.Context, task.Submission) (task.Task, bool, error)
+	Complete(context.Context, string) (task.Task, bool, error)
+	Cancel(context.Context, string) (task.Task, bool, error)
 	Overview(context.Context) (task.Overview, error)
 	MaxGPU() int
 }
@@ -24,6 +26,8 @@ func New(manager Manager) http.Handler {
 	h := handler{manager: manager}
 	mux := http.NewServeMux()
 	mux.HandleFunc("POST /api/tasks", h.submit)
+	mux.HandleFunc("POST /api/tasks/{id}/complete", taskAction(manager.Complete))
+	mux.HandleFunc("POST /api/tasks/{id}/cancel", taskAction(manager.Cancel))
 	mux.HandleFunc("GET /api/overview", h.overview)
 	return mux
 }
@@ -73,12 +77,36 @@ func (h handler) submit(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	status := http.StatusOK
-	if result.Phase == task.Submitting {
+	if result.Phase == task.Submitting || result.Phase == task.Canceling {
 		status = http.StatusAccepted
 	} else if created {
 		status = http.StatusCreated
 	}
 	writeJSON(w, status, result)
+}
+
+func taskAction(action func(context.Context, string) (task.Task, bool, error)) http.HandlerFunc {
+	return func(w http.ResponseWriter, r *http.Request) {
+		ctx, cancel := context.WithTimeout(r.Context(), 9*time.Second)
+		defer cancel()
+		id := r.PathValue("id")
+		result, accepted, err := action(ctx, id)
+		switch {
+		case errors.Is(err, task.ErrTaskNotFound):
+			writeError(w, http.StatusNotFound, "TASK_NOT_FOUND", task.ErrTaskNotFound.Error(), false)
+		case errors.Is(err, task.ErrTaskStateConflict):
+			writeError(w, http.StatusConflict, "TASK_STATE_CONFLICT", err.Error(), false)
+		case errors.Is(err, task.ErrClusterMismatch):
+			writeError(w, http.StatusConflict, "CLUSTER_MISMATCH", err.Error(), false)
+		case err != nil:
+			slog.Warn("task action could not be confirmed", "task_id", id, "path", r.URL.Path, "error", err)
+			writeError(w, http.StatusServiceUnavailable, "ACTION_UNCONFIRMED", "The action could not be confirmed. Retry the same action.", true)
+		case accepted:
+			writeJSON(w, http.StatusAccepted, result)
+		default:
+			writeJSON(w, http.StatusOK, result)
+		}
+	}
 }
 
 func (h handler) overview(w http.ResponseWriter, r *http.Request) {

@@ -7,10 +7,12 @@ import (
 	"time"
 )
 
+var errPodObservationDeferred = errors.New("shared Pod observation unavailable or older than task state")
+
 func (m *Manager) reconcileAcceptedTask(ctx context.Context, saved Task) Task {
 	attempt, cancel := context.WithTimeout(ctx, immediateTimeout)
 	defer cancel()
-	current, err := m.reconcileTask(attempt, saved.ID)
+	current, err := m.reconcileTask(attempt, saved.ID, nil)
 	if err == nil {
 		return current
 	}
@@ -22,14 +24,17 @@ func (m *Manager) reconcileAcceptedTask(ctx context.Context, saved Task) Task {
 	return saved
 }
 
-func (m *Manager) reconcileTask(ctx context.Context, id string) (Task, error) {
+func (m *Manager) reconcileTask(ctx context.Context, id string, snapshot *podSnapshot) (Task, error) {
 	for ctx.Err() == nil {
 		t, err := m.store.Get(ctx, id)
 		if err != nil || t.Status.Terminal() {
 			return t, err
 		}
 
-		readyToSave, err := m.reconcileJob(ctx, &t)
+		readyToSave, err := m.reconcileJob(ctx, &t, snapshot)
+		if errors.Is(err, errPodObservationDeferred) {
+			return t, nil
+		}
 		if err != nil {
 			return t, err
 		}
@@ -50,11 +55,14 @@ func (m *Manager) reconcileTask(ctx context.Context, id string) (Task, error) {
 }
 
 // A false result without an error asks the caller to reload a changed task.
-func (m *Manager) reconcileJob(ctx context.Context, t *Task) (readyToSave bool, err error) {
+func (m *Manager) reconcileJob(ctx context.Context, t *Task, snapshot *podSnapshot) (readyToSave bool, err error) {
+	if t.CancelRequestedAt != nil {
+		return m.reconcileCancellation(ctx, t)
+	}
 	job, err := m.cluster.GetJob(ctx, t.JobName)
 	switch {
 	case err == nil:
-		return m.observeExistingJob(ctx, t, job)
+		return m.observeExistingJob(ctx, t, job, snapshot)
 	case !errors.Is(err, ErrJobNotFound):
 		return false, err
 	case t.JobUID != "":
@@ -65,30 +73,41 @@ func (m *Manager) reconcileJob(ctx context.Context, t *Task) (readyToSave bool, 
 	}
 }
 
-func (m *Manager) observeExistingJob(ctx context.Context, t *Task, job Job) (bool, error) {
+func (m *Manager) observeExistingJob(ctx context.Context, t *Task, job Job, snapshot *podSnapshot) (bool, error) {
 	if !ownsJob(*t, job) {
-		t.Reason, t.Message = "JOB_NAME_CONFLICT", "The Job's task annotation or UID does not match this task."
+		markJobConflict(t)
 		return true, nil
 	}
 	if t.JobUID == "" {
-		t.JobUID = job.UID
-		now := time.Now().UTC()
-		t.JobConfirmedAt = &now
 		t.Phase, t.Reason, t.Message = "", "", ""
-		// Persist confirmed identity even if reading Pods subsequently fails.
-		updated, err := m.store.Update(ctx, *t)
+		updated, err := m.confirmJob(ctx, t, job)
 		if err != nil || !updated {
 			return false, err
 		}
-		t.Version++
 	}
 
-	pods, err := m.cluster.Pods(ctx, job.UID)
+	pods, observedAt, err := m.podsForObservation(ctx, *t, job, snapshot)
 	if err != nil && !job.Status.Terminal() {
 		return false, err
 	}
-	observe(t, job, pods, time.Now().UTC())
+	observe(t, job, pods, observedAt)
 	return true, nil
+}
+
+func (m *Manager) podsForObservation(ctx context.Context, t Task, job Job, snapshot *podSnapshot) ([]Pod, time.Time, error) {
+	if snapshot == nil {
+		pods, err := m.cluster.Pods(ctx, job.UID)
+		return pods, time.Now().UTC(), err
+	}
+	// An immediate action or another instance can store a newer observation
+	// while this round is collecting its Pods.
+	if snapshot.err != nil || (t.ObservedAt != nil && t.ObservedAt.After(snapshot.startedAt)) {
+		return nil, time.Now().UTC(), errPodObservationDeferred
+	}
+	if job.Status.Terminal() {
+		return snapshot.byJob[job.UID], time.Now().UTC(), nil
+	}
+	return snapshot.byJob[job.UID], snapshot.observedAt, nil
 }
 
 func (m *Manager) createUnconfirmedJob(ctx context.Context, t *Task) (bool, error) {
@@ -123,7 +142,7 @@ func (m *Manager) createUnconfirmedJob(ctx context.Context, t *Task) (bool, erro
 		job = lookup
 	}
 	if !ownsJob(*t, job) {
-		t.Reason, t.Message = "JOB_NAME_CONFLICT", "The Job's task annotation or UID does not match this task."
+		markJobConflict(t)
 		return true, nil
 	}
 
@@ -131,6 +150,21 @@ func (m *Manager) createUnconfirmedJob(ctx context.Context, t *Task) (bool, erro
 	t.JobUID, t.JobConfirmedAt = job.UID, &now
 	observe(t, job, nil, now)
 	return true, nil
+}
+
+// Keep the verified identity even if a subsequent operation fails.
+func (m *Manager) confirmJob(ctx context.Context, t *Task, job Job) (bool, error) {
+	now := time.Now().UTC()
+	t.JobUID, t.JobConfirmedAt = job.UID, &now
+	updated, err := m.store.Update(ctx, *t)
+	if updated {
+		t.Version++
+	}
+	return updated, err
+}
+
+func markJobConflict(t *Task) {
+	t.Reason, t.Message = "JOB_NAME_CONFLICT", "The Job's task annotation or UID does not match this task."
 }
 
 func ownsJob(t Task, job Job) bool {

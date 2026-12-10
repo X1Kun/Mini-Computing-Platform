@@ -17,6 +17,7 @@ import (
 	"k8s.io/apimachinery/pkg/util/yaml"
 	batchclient "k8s.io/client-go/kubernetes/typed/batch/v1"
 	coreclient "k8s.io/client-go/kubernetes/typed/core/v1"
+	"k8s.io/client-go/rest"
 	"k8s.io/client-go/tools/clientcmd"
 )
 
@@ -42,6 +43,7 @@ type Client struct {
 	config   Config
 	template *batchv1.Job
 	gpu      corev1.ResourceName
+	rest     *rest.Config
 }
 
 func New(config Config) (*Client, error) {
@@ -51,20 +53,20 @@ func New(config Config) (*Client, error) {
 	}
 	loading := clientcmd.NewDefaultClientConfigLoadingRules()
 	overrides := &clientcmd.ConfigOverrides{CurrentContext: config.Context}
-	rest, err := clientcmd.NewNonInteractiveDeferredLoadingClientConfig(loading, overrides).ClientConfig()
+	restConfig, err := clientcmd.NewNonInteractiveDeferredLoadingClientConfig(loading, overrides).ClientConfig()
 	if err != nil {
 		return nil, fmt.Errorf("load kubeconfig context %q: %w", config.Context, err)
 	}
-	core, err := coreclient.NewForConfig(rest)
+	core, err := coreclient.NewForConfig(restConfig)
 	if err != nil {
 		return nil, err
 	}
-	batch, err := batchclient.NewForConfig(rest)
+	batch, err := batchclient.NewForConfig(restConfig)
 	if err != nil {
 		return nil, err
 	}
 	return &Client{
-		core: core, batch: batch, config: config, template: template,
+		core: core, batch: batch, config: config, template: template, rest: restConfig,
 		gpu: corev1.ResourceName(config.GPUResource),
 	}, nil
 }
@@ -175,11 +177,15 @@ func (c *Client) GetJob(ctx context.Context, name string) (task.Job, error) {
 }
 
 func (c *Client) CreateJob(ctx context.Context, t task.Task) (task.Job, error) {
+	return c.createJob(ctx, c.buildJob(t))
+}
+
+func (c *Client) createJob(ctx context.Context, manifest *batchv1.Job) (task.Job, error) {
 	job := new(batchv1.Job)
 	// Every Create must have its own persisted attempt. An SDK retry could
 	// hide an ambiguous earlier response behind a later definitive rejection.
 	err := c.batch.RESTClient().Post().Namespace(c.config.Namespace).Resource("jobs").
-		MaxRetries(0).Body(c.buildJob(t)).Do(ctx).Into(job)
+		MaxRetries(0).Body(manifest).Do(ctx).Into(job)
 	switch {
 	case apierrors.IsAlreadyExists(err):
 		return task.Job{}, task.ErrJobAlreadyExists
@@ -195,12 +201,16 @@ func (c *Client) CreateJob(ctx context.Context, t task.Task) (task.Job, error) {
 func jobObservation(job *batchv1.Job) task.Job {
 	observation := task.Job{
 		Name: job.Name, UID: string(job.UID), TaskID: job.Annotations[TaskAnnotation],
+		ResourceVersion: job.ResourceVersion, SuspendRequested: job.Spec.Suspend != nil && *job.Spec.Suspend,
 	}
 	for _, condition := range job.Status.Conditions {
 		if condition.Status != corev1.ConditionTrue {
 			continue
 		}
 		switch condition.Type {
+		case batchv1.JobSuspended:
+			observation.Suspended = true
+			continue
 		case batchv1.JobComplete:
 			observation.Status = task.Completed
 		case batchv1.JobFailed:
@@ -213,7 +223,6 @@ func jobObservation(job *batchv1.Job) task.Job {
 		if job.Status.CompletionTime != nil {
 			observation.FinishedAt = observedTime(*job.Status.CompletionTime)
 		}
-		break
 	}
 	return observation
 }
@@ -244,6 +253,7 @@ func (c *Client) Pods(ctx context.Context, jobUID string) ([]task.Pod, error) {
 
 func podObservation(pod *corev1.Pod, gpu corev1.ResourceName) task.Pod {
 	observation := task.Pod{
+		Name: pod.Name,
 		Node: pod.Spec.NodeName, Terminal: pod.Status.Phase == corev1.PodSucceeded || pod.Status.Phase == corev1.PodFailed,
 		Terminating: pod.DeletionTimestamp != nil,
 	}

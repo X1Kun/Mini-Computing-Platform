@@ -15,30 +15,33 @@ const (
 	Queued    Status = "QUEUED"
 	Running   Status = "RUNNING"
 	Completed Status = "COMPLETED"
+	Canceled  Status = "CANCELED"
 	Failed    Status = "FAILED"
 
 	Submitting Phase = "SUBMITTING"
 	Starting   Phase = "STARTING"
 	Finishing  Phase = "FINISHING"
+	Canceling  Phase = "CANCELING"
 )
 
-func (s Status) Terminal() bool { return s == Completed || s == Failed }
+func (s Status) Terminal() bool { return s == Completed || s == Canceled || s == Failed }
 
 type Task struct {
-	ID              string     `json:"task_id"`
-	Name            string     `json:"name"`
-	GPUCount        int        `json:"gpu_count"`
-	DurationSeconds int        `json:"simulation_duration_seconds"`
-	Status          Status     `json:"status"`
-	Phase           Phase      `json:"phase,omitempty"`
-	Reason          string     `json:"reason,omitempty"`
-	Message         string     `json:"message,omitempty"`
-	Node            string     `json:"node,omitempty"`
-	SubmittedAt     time.Time  `json:"submitted_at"`
-	StartedAt       *time.Time `json:"started_at,omitempty"`
-	FinishedAt      *time.Time `json:"finished_at,omitempty"`
-	ObservedAt      *time.Time `json:"observed_at,omitempty"`
-	ExitCode        *int       `json:"exit_code,omitempty"`
+	ID                string     `json:"task_id"`
+	Name              string     `json:"name"`
+	GPUCount          int        `json:"gpu_count"`
+	DurationSeconds   int        `json:"simulation_duration_seconds"`
+	Status            Status     `json:"status"`
+	Phase             Phase      `json:"phase,omitempty"`
+	Reason            string     `json:"reason,omitempty"`
+	Message           string     `json:"message,omitempty"`
+	Node              string     `json:"node,omitempty"`
+	SubmittedAt       time.Time  `json:"submitted_at"`
+	StartedAt         *time.Time `json:"started_at,omitempty"`
+	CancelRequestedAt *time.Time `json:"cancel_requested_at,omitempty"`
+	FinishedAt        *time.Time `json:"finished_at,omitempty"`
+	ObservedAt        *time.Time `json:"observed_at,omitempty"`
+	ExitCode          *int       `json:"exit_code,omitempty"`
 
 	Namespace       string     `json:"-"`
 	JobName         string     `json:"-"`
@@ -62,6 +65,9 @@ var (
 	ErrJobNotFound        = errors.New("job not found")
 	ErrJobAlreadyExists   = errors.New("job already exists")
 	ErrJobRejected        = errors.New("job creation definitively rejected")
+	ErrJobChanged         = errors.New("job changed before it could be suspended")
+	ErrTaskNotFound       = errors.New("task not found")
+	ErrTaskStateConflict  = errors.New("action is unavailable in the current task state")
 )
 
 var keyPattern = regexp.MustCompile(`^[A-Za-z0-9._-]{1,128}$`)
@@ -97,21 +103,26 @@ type Store interface {
 	Replay(context.Context, Submission) (saved Task, found bool, err error)
 	Accept(context.Context, Submission, Task, error) (saved Task, created bool, err error)
 	Get(context.Context, string) (Task, error)
+	RequestCancel(context.Context, string, time.Time) (Task, error)
 	List(context.Context, bool) ([]Task, error)
 	Update(context.Context, Task) (updated bool, err error)
 }
 
 type Job struct {
-	Name       string
-	UID        string
-	TaskID     string
-	Status     Status
-	Reason     string
-	Message    string
-	FinishedAt *time.Time
+	Name             string
+	UID              string
+	TaskID           string
+	Status           Status
+	Reason           string
+	Message          string
+	FinishedAt       *time.Time
+	ResourceVersion  string
+	SuspendRequested bool
+	Suspended        bool
 }
 
 type Pod struct {
+	Name          string
 	JobUID        string
 	Node          string
 	GPUCount      int
@@ -135,7 +146,10 @@ type Cluster interface {
 	Nodes(context.Context) ([]Node, error)
 	GetJob(context.Context, string) (Job, error)
 	CreateJob(context.Context, Task) (Job, error)
+	CreateSuspendedJob(context.Context, Task) (Job, error)
+	SuspendJob(context.Context, Job) (Job, error)
 	Pods(context.Context, string) ([]Pod, error)
+	SignalCompletion(context.Context, string) error
 }
 
 type Worker struct {
