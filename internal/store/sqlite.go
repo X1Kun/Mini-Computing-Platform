@@ -21,7 +21,7 @@ import (
 var schema string
 
 const (
-	schemaVersion  = 3
+	schemaVersion  = 4
 	demoScope      = "demo"
 	busyTimeout    = 5 * time.Second
 	defaultBusySQL = "PRAGMA busy_timeout = 5000"
@@ -29,7 +29,7 @@ const (
 	timeLayout  = "2006-01-02T15:04:05.000000000Z"
 	taskColumns = `task_id, name, gpu_count, duration_seconds, namespace, job_name,
 		job_uid, job_confirmed_at, create_attempted, status, phase, reason, message, node,
-		submitted_at, started_at, finished_at, observed_at, exit_code, version`
+		submitted_at, started_at, finished_at, observed_at, exit_code, version, cancel_requested_at`
 )
 
 type SQLite struct{ db *sql.DB }
@@ -83,14 +83,38 @@ func (s *SQLite) initSchema(ctx context.Context) error {
 			if _, err := tx.ExecContext(ctx, schema); err != nil {
 				return err
 			}
-			_, err := tx.ExecContext(ctx, fmt.Sprintf("PRAGMA user_version = %d", schemaVersion))
-			return err
+		case 3:
+			if err := migrateV3(ctx, tx); err != nil {
+				return err
+			}
 		case schemaVersion:
 			return nil
 		default:
 			return fmt.Errorf("unsupported SQLite schema version %d (expected %d). Use a new -db path", version, schemaVersion)
 		}
+		_, err := tx.ExecContext(ctx, fmt.Sprintf("PRAGMA user_version = %d", schemaVersion))
+		return err
 	})
+}
+
+func migrateV3(ctx context.Context, tx *sql.Tx) error {
+	// Rebuild the table to extend the status and phase CHECK constraints.
+	if _, err := tx.ExecContext(ctx, `DROP INDEX tasks_pending;
+		ALTER TABLE tasks RENAME TO tasks_v3;`); err != nil {
+		return err
+	}
+	if _, err := tx.ExecContext(ctx, schema); err != nil {
+		return err
+	}
+	const columns = `task_id, idempotency_scope, idempotency_key, request_fingerprint,
+		name, gpu_count, duration_seconds, namespace, job_name, job_uid, job_confirmed_at,
+		create_attempted, status, phase, reason, message, node, submitted_at, started_at,
+		finished_at, observed_at, exit_code, version`
+	if _, err := tx.ExecContext(ctx, "INSERT INTO tasks ("+columns+") SELECT "+columns+" FROM tasks_v3"); err != nil {
+		return err
+	}
+	_, err := tx.ExecContext(ctx, "DROP TABLE tasks_v3")
+	return err
 }
 
 func (s *SQLite) Binding(ctx context.Context) (task.Binding, error) {
@@ -210,7 +234,71 @@ func replay(ctx context.Context, q querier, key, fingerprint string) (task.Task,
 }
 
 func (s *SQLite) Get(ctx context.Context, id string) (task.Task, error) {
-	return scanTask(s.db.QueryRowContext(ctx, "SELECT "+taskColumns+" FROM tasks WHERE task_id = ?", id))
+	return getTask(ctx, s.db, id)
+}
+
+func getTask(ctx context.Context, q querier, id string) (task.Task, error) {
+	t, err := scanTask(q.QueryRowContext(ctx, "SELECT "+taskColumns+" FROM tasks WHERE task_id = ?", id))
+	if errors.Is(err, sql.ErrNoRows) {
+		return t, fmt.Errorf("%w: %w", task.ErrTaskNotFound, err)
+	}
+	return t, err
+}
+
+func (s *SQLite) RequestCancel(ctx context.Context, id string, now time.Time) (task.Task, error) {
+	saved, err := s.Get(ctx, id)
+	if err != nil {
+		return task.Task{}, err
+	}
+	needed, err := needsCancellation(saved)
+	if err != nil || !needed {
+		return saved, err
+	}
+
+	err = s.write(ctx, func(tx *sql.Tx) error {
+		t, err := getTask(ctx, tx, id)
+		if err != nil {
+			return err
+		}
+		saved = t
+		needed, err := needsCancellation(t)
+		if err != nil || !needed {
+			return err
+		}
+		// The immediate transaction holds the write lock from the read through commit.
+		result, err := tx.ExecContext(ctx, `UPDATE tasks SET cancel_requested_at = ?, phase = ?,
+			reason = '', message = '', version = version + 1
+			WHERE task_id = ? AND version = ? AND cancel_requested_at IS NULL`, date(&now), task.Canceling, id, t.Version)
+		if err != nil {
+			return err
+		}
+		count, err := result.RowsAffected()
+		if err != nil {
+			return err
+		}
+		if count != 1 {
+			return errors.New("cancellation update did not match the current task")
+		}
+		saved.CancelRequestedAt, saved.Phase = &now, task.Canceling
+		saved.Reason, saved.Message = "", ""
+		saved.Version++
+		return nil
+	})
+	if err != nil {
+		return task.Task{}, err
+	}
+	return saved, nil
+}
+
+func needsCancellation(t task.Task) (bool, error) {
+	switch {
+	case t.Status == task.Canceled:
+		return false, nil
+	case t.Status.Terminal():
+		return false, task.ErrTaskStateConflict
+	default:
+		return t.CancelRequestedAt == nil, nil
+	}
 }
 
 func (s *SQLite) List(ctx context.Context, pendingOnly bool) ([]task.Task, error) {
@@ -242,9 +330,11 @@ func (s *SQLite) Update(ctx context.Context, t task.Task) (bool, error) {
 		result, err := tx.ExecContext(ctx, `UPDATE tasks SET job_uid = ?, job_confirmed_at = ?,
 			create_attempted = ?, status = ?, phase = ?, reason = ?, message = ?, node = ?,
 			started_at = ?, finished_at = ?, observed_at = ?, exit_code = ?, version = version + 1
-			WHERE task_id = ? AND version = ? AND status IN ('QUEUED', 'RUNNING')`,
+			WHERE task_id = ? AND version = ? AND status IN ('QUEUED', 'RUNNING')
+				AND cancel_requested_at IS ?`,
 			t.JobUID, date(t.JobConfirmedAt), t.CreateAttempted, t.Status, t.Phase, t.Reason, t.Message, t.Node,
-			date(t.StartedAt), date(t.FinishedAt), date(t.ObservedAt), t.ExitCode, t.ID, t.Version)
+			date(t.StartedAt), date(t.FinishedAt), date(t.ObservedAt), t.ExitCode,
+			t.ID, t.Version, date(t.CancelRequestedAt))
 		if err != nil {
 			return err
 		}
@@ -260,10 +350,10 @@ type scanner interface{ Scan(...any) error }
 func scanTask(row scanner) (task.Task, error) {
 	var t task.Task
 	var submitted string
-	var confirmed, started, finished, observed sql.NullString
+	var confirmed, started, finished, observed, cancelRequested sql.NullString
 	err := row.Scan(&t.ID, &t.Name, &t.GPUCount, &t.DurationSeconds, &t.Namespace, &t.JobName, &t.JobUID,
 		&confirmed, &t.CreateAttempted, &t.Status, &t.Phase, &t.Reason, &t.Message, &t.Node,
-		&submitted, &started, &finished, &observed, &t.ExitCode, &t.Version)
+		&submitted, &started, &finished, &observed, &t.ExitCode, &t.Version, &cancelRequested)
 	if err != nil {
 		return t, err
 	}
@@ -277,6 +367,7 @@ func scanTask(row scanner) (task.Task, error) {
 	}{
 		{confirmed, &t.JobConfirmedAt}, {started, &t.StartedAt},
 		{finished, &t.FinishedAt}, {observed, &t.ObservedAt},
+		{cancelRequested, &t.CancelRequestedAt},
 	} {
 		if field.value.Valid {
 			parsed, err := time.Parse(timeLayout, field.value.String)

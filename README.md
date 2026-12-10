@@ -1,6 +1,6 @@
 # Mini AI Computing Platform
 
-本地集群使用 kind、Kubernetes Job 和默认调度器。`node-a` 提供 4 张、`node-b` 提供 2 张模拟 GPU。每个 Job 的单个 Pod 申请任务所需的全部 `demo.example.com/gpu`，两台 worker 都放不下时由 Kubernetes 排队。示例 worker 用定时退出模拟任务完成。平台架构见 [design.md](design.md)。
+本地集群使用 kind、Kubernetes Job 和默认调度器。`node-a` 提供 4 张、`node-b` 提供 2 张模拟 GPU。每个 Job 的单个 Pod 申请任务所需的全部 `demo.example.com/gpu`，两台 worker 都放不下时由 Kubernetes 排队。示例 worker 可定时退出，也可收到提前完成信号后退出。平台架构见 [design.md](design.md)。
 
 ## 本地集群
 
@@ -45,7 +45,7 @@ kubectl --context kind-mini-ai -n mini-ai-tasks delete job gpu-task-demo --casca
 
 ## 启动 API 和网页
 
-Go API 和 React 都在宿主机运行。API 通过 `client-go` 创建 Job 和读取执行状态，SQLite 持久化任务、幂等键和终态。数据库默认位于 `data/tasks.db`，它及 WAL 文件应保留在宿主机的同一个本地目录。新库由 [`schema.sql`](internal/store/schema.sql) 一次建成，已有版本 3 的开发库可继续使用。早期版本 1 或 2 的开发库请用 `-db` 指定一个新路径。
+Go API 和 React 都在宿主机运行。API 通过 `client-go` 创建 Job 和读取执行状态，SQLite 持久化任务、幂等键、取消意图和终态。数据库默认位于 `data/tasks.db`，它及 WAL 文件应保留在宿主机的同一个本地目录。新库由 [`schema.sql`](internal/store/schema.sql) 一次建成，已有版本 3 的开发库启动时会在事务中升级到版本 4，保留任务和 Job 关联。早期版本 1 或 2 的开发库请用 `-db` 指定一个新路径。
 
 应用需要 Go 1.22 或以上、启用 CGO 的 C 编译器，以及符合 Vite 要求的 Node.js `^20.19.0 || >=22.12.0`。已验证 Go `1.25.11`、Node.js `20.20.2`、npm `10.8.2`，kind 和 Kubernetes 版本见上文。
 
@@ -72,6 +72,8 @@ kubectl --context kind-mini-ai get nodes -L demo.example.com/gpu-node
 ### 使用受限账号
 
 默认 kind kubeconfig 可用于本地快速启动。需要用最小权限运行宿主机 API 时，应用 RBAC 并生成一个只含任务账号的临时 kubeconfig。以下命令使用默认命名空间和节点名称。自定义名称时同步调整 RBAC 中的命名空间和 `resourceNames`。
+
+任务账号通过 `patch jobs` 挂起 Job，通过 `create pods/exec` 向固定的 worker 容器发送提前完成信号。两项权限都限定在任务命名空间。
 
 ```bash
 kubectl --context kind-mini-ai apply -f config/kind/api-rbac.yaml
@@ -108,11 +110,22 @@ curl -sS http://127.0.0.1:8080/api/overview | jq
 
 Go 后台以两秒为周期对账，页面以两秒为周期读取概览，并在提交受理后立即刷新。worker 退出后，API 用 `phase=FINISHING` 表示等待 Job 确认结果，页面继续显示「进行中」。节点占用显示平台 Pod 的 GPU 请求数，采集失败时会标出过期或未知。
 
-API 重启时沿用原数据库和命名空间，未终态任务会继续对账。若检测到命名空间 UID 变化，API 会记录不匹配并暂停受理新任务，重启后仍会保持暂停，直到再次验证原 UID。旧库仍可查历史，新集群请用 `-db data/new-cluster.db` 开一份库。保留平台创建的终态 Job，直到专用集群退役。
+API 重启时沿用原数据库和命名空间，未终态任务会继续对账。若检测到命名空间 UID 变化，API 会记录不匹配并暂停受理新任务，重启后仍会保持暂停，直到再次验证原 UID。旧库仍可查历史，新集群请用 `-db data/new-cluster.db` 开一份库。终态任务对应的 Job（包括取消后挂起的 Job）保留到专用集群退役。
+
+### 提前完成和取消
+
+页面对正在运行的任务显示「提前完成」，对尚未终结且未在取消的任务显示「取消」。也可从概览读取任务 ID 后直接调用 API，将下面的变量分别替换为一项正在运行的任务和一项可取消的任务。
+
+```bash
+curl -i -X POST "http://127.0.0.1:8080/api/tasks/$running_task_id/complete"
+curl -i -X POST "http://127.0.0.1:8080/api/tasks/$cancel_task_id/cancel"
+```
+
+收到 `202` 后，可按任务 ID 在概览中确认最终状态。提前完成由 Job 的完成条件确认。取消请求先写入 SQLite，API 重启后继续处理。取消中的任务显示 `CANCELING`，直到确认 Job 已停止且关联 Pod 都已终止或消失。Kubernetes 根据 Pod 的实际状态释放 GPU。对已完成任务重复完成、对已取消任务重复取消均返回 `200`。状态冲突返回 `409`，未知任务返回 `404`，收到可重试的 `503` 时可对相同任务重试同一动作。
 
 ## 验证应用和清理
 
-先让模拟 GPU 空闲。在仓库根目录执行以下命令。冒烟测试会把示例 worker 镜像加载到 kind。应用集成测试通过 HTTP 提交 4、2、1 卡任务，核对 SQLite、Job、Pod UID 和节点卡数，并在结束时移除本次生成的测试命名空间。
+先让模拟 GPU 空闲。在仓库根目录执行以下命令。冒烟测试会把示例 worker 镜像加载到 kind。应用集成测试通过 HTTP 分别验证自然完成、提前完成和取消后的 4→2→1 卡补位，核对 SQLite、Job、Pod UID 和节点卡数。测试使用 kind 管理员凭据创建并清理临时命名空间和 RBAC，两个手动操作场景由受限账号执行。
 
 ```bash
 go test -race ./...
@@ -123,7 +136,7 @@ npm --prefix web run build
 go test -tags=integration -count=1 -v ./tests/integration
 ```
 
-页面可用同一个 4、2、1 流程手工验证。等 4 卡任务在 A 上运行约十秒后提交 2 卡任务，等它在 B 上运行后马上提交 1 卡任务。等 4 卡任务自然完成，观察 1 卡任务到 A 启动和节点占用变化。
+页面可用同一个 4→2→1 卡流程手工验证。用 `go run ./cmd/api -duration 180` 启动 API，等 4 卡任务在 A 运行后提交 2 卡任务，等它在 B 运行后提交 1 卡任务。确认 1 卡任务排队后，在 4 卡任务上选择「提前完成」或「取消」，观察其终态及 1 卡任务在 A 启动。清空运行中的演示任务后，可重跑另一种操作。
 
 浏览器验收额外验证了首次 `202` 响应丢失的情况。页面用原键和参数重试，待提交任务出现在列表中。恢复 Job 访问权限后，同一任务进入运行并自然完成，SQLite、概览与 Kubernetes Job 的任务 ID 一致。
 
@@ -131,6 +144,6 @@ go test -tags=integration -count=1 -v ./tests/integration
 
 ## 当前里程碑
 
-应用支持提交、查询、自然完成和单实例重启恢复。手动完成、取消、跨实例故障验收与 worker 节点故障实验见 [开发阶段](design.md#6-开发阶段)。
+应用支持提交、查询、自然完成、提前完成、取消和单实例重启恢复。跨实例故障验收与 worker 节点故障实验见 [开发阶段](design.md#6-开发阶段)。
 
 Codex 协助梳理 Spec、实现 API 和页面，并编写了真实 SQLite 与 kind 验收测试。复查时发现 `client-go` 自带的重试可能让一次已持久化的创建尝试包含多个写请求。Job 创建显式禁用该重试，由对账负责重新查询和发起下一次尝试。测试覆盖该行为，以及受理时序、丢失确认、同键重放和终态恢复。

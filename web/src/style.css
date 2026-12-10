@@ -50,7 +50,7 @@ code { display: block; margin-top: 5px; color: var(--muted); font-size: .76rem; 
 .task-panel { margin-top: 18px; }
 .empty { color: var(--muted); padding: 24px 0; border-top: 1px solid var(--line); }
 .table-wrap { overflow-x: auto; }
-table { border-collapse: collapse; width: 100%; min-width: 620px; text-align: left; }
+table { border-collapse: collapse; width: 100%; min-width: 720px; text-align: left; }
 th, td { padding: 11px 10px; border-bottom: 1px solid var(--line); vertical-align: top; font-size: .88rem; }
 th { background: #f6f9fb; color: var(--muted); font-weight: 650; }
 td:first-child { width: 31%; overflow-wrap: anywhere; }
@@ -58,10 +58,14 @@ td:first-child { width: 31%; overflow-wrap: anywhere; }
 .gpu-cell { text-align: center; width: 55px; }
 th:nth-child(2) { text-align: center; }
 .running { background: #dceef6; color: #175374; }
-.queued { background: #fbefda; color: #75490c; }
+.queued, .canceling { background: #fbefda; color: #75490c; }
+.canceled { background: #e7edf2; color: #304a59; }
 .failed { background: #fae7e4; color: #903735; }
 .reason, .timestamps span { display: block; margin-top: 4px; font-size: .8rem; color: var(--muted); }
 .timestamps span { white-space: nowrap; }
+.task-actions { display: flex; flex-wrap: wrap; gap: 6px; }
+.task-actions button { min-height: 36px; padding: 5px 9px; font-size: .82rem; }
+.task-actions + .notice { margin-top: 5px; }
 details { color: var(--muted); margin-top: 5px; font-size: .78rem; }
 details p { margin-top: 4px; overflow-wrap: anywhere; }
 summary { cursor: pointer; }

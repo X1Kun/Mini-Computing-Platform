@@ -11,6 +11,7 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"path/filepath"
+	"slices"
 	"sync"
 	"testing"
 	"time"
@@ -32,15 +33,25 @@ var workers = []task.Worker{
 var errUnreachable = errors.New("test API server unavailable")
 
 type fakeCluster struct {
-	mu            sync.Mutex
-	uid           string
-	unavailable   bool
-	createError   error
-	loseCreateAck bool
-	createCalls   int
-	beforeCreate  func(task.Task)
-	jobs          map[string]task.Job
-	pods          []task.Pod
+	mu             sync.Mutex
+	uid            string
+	namespaceReads int
+	unavailable    bool
+	createError    error
+	loseCreateAck  bool
+	createCalls    int
+	beforeCreate   func(task.Task)
+	beforeReserve  func(task.Task)
+	beforeSuspend  func(task.Job) error
+	suspendCalls   int
+	waitForSuspend bool
+	onSignal       func(string) error
+	signals        []string
+	jobs           map[string]task.Job
+	pods           []task.Pod
+	podsError      error
+	podLists       []string
+	beforeGetJob   func()
 }
 
 func newCluster() *fakeCluster {
@@ -50,6 +61,7 @@ func newCluster() *fakeCluster {
 func (f *fakeCluster) NamespaceUID(context.Context) (string, error) {
 	f.mu.Lock()
 	defer f.mu.Unlock()
+	f.namespaceReads++
 	if f.unavailable {
 		return "", errUnreachable
 	}
@@ -64,6 +76,9 @@ func (f *fakeCluster) Nodes(context.Context) ([]task.Node, error) {
 }
 
 func (f *fakeCluster) GetJob(_ context.Context, name string) (task.Job, error) {
+	if f.beforeGetJob != nil {
+		f.beforeGetJob()
+	}
 	f.mu.Lock()
 	defer f.mu.Unlock()
 	job, ok := f.jobs[name]
@@ -74,19 +89,33 @@ func (f *fakeCluster) GetJob(_ context.Context, name string) (task.Job, error) {
 }
 
 func (f *fakeCluster) CreateJob(_ context.Context, input task.Task) (task.Job, error) {
-	f.mu.Lock()
-	defer f.mu.Unlock()
-	f.createCalls++
 	if f.beforeCreate != nil {
 		f.beforeCreate(input)
 	}
+	return f.createJob(input, false)
+}
+
+func (f *fakeCluster) CreateSuspendedJob(_ context.Context, input task.Task) (task.Job, error) {
+	if f.beforeReserve != nil {
+		f.beforeReserve(input)
+	}
+	return f.createJob(input, true)
+}
+
+func (f *fakeCluster) createJob(input task.Task, suspended bool) (task.Job, error) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	f.createCalls++
 	if f.createError != nil {
 		return task.Job{}, f.createError
 	}
 	if _, exists := f.jobs[input.JobName]; exists {
 		return task.Job{}, task.ErrJobAlreadyExists
 	}
-	job := task.Job{Name: input.JobName, UID: fmt.Sprintf("job-uid-%d", f.createCalls), TaskID: input.ID}
+	job := task.Job{
+		Name: input.JobName, UID: fmt.Sprintf("job-uid-%d", f.createCalls), TaskID: input.ID,
+		ResourceVersion: "1", SuspendRequested: suspended, Suspended: suspended && !f.waitForSuspend,
+	}
 	f.jobs[job.Name] = job
 	if f.loseCreateAck {
 		return task.Job{}, context.DeadlineExceeded
@@ -94,9 +123,43 @@ func (f *fakeCluster) CreateJob(_ context.Context, input task.Task) (task.Job, e
 	return job, nil
 }
 
+func (f *fakeCluster) SuspendJob(_ context.Context, observed task.Job) (task.Job, error) {
+	f.mu.Lock()
+	f.suspendCalls++
+	f.mu.Unlock()
+	if f.beforeSuspend != nil {
+		if err := f.beforeSuspend(observed); err != nil {
+			return task.Job{}, err
+		}
+	}
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	job := f.jobs[observed.Name]
+	if job.UID != observed.UID || job.ResourceVersion != observed.ResourceVersion {
+		return task.Job{}, task.ErrJobChanged
+	}
+	job.SuspendRequested, job.Suspended = true, !f.waitForSuspend
+	f.jobs[job.Name] = job
+	return job, nil
+}
+
+func (f *fakeCluster) SignalCompletion(_ context.Context, podName string) error {
+	f.mu.Lock()
+	f.signals = append(f.signals, podName)
+	f.mu.Unlock()
+	if f.onSignal != nil {
+		return f.onSignal(podName)
+	}
+	return nil
+}
+
 func (f *fakeCluster) Pods(_ context.Context, uid string) ([]task.Pod, error) {
 	f.mu.Lock()
 	defer f.mu.Unlock()
+	f.podLists = append(f.podLists, uid)
+	if f.podsError != nil {
+		return nil, f.podsError
+	}
 	var pods []task.Pod
 	for _, p := range f.pods {
 		if uid == "" || p.JobUID == uid {
@@ -533,10 +596,16 @@ func TestOverviewReportsStatusAndBoundNonterminalGPUUsage(t *testing.T) {
 		{JobUID: a.UID, Node: "worker-a", GPUCount: 4, Terminal: true},
 		{JobUID: "other", Node: "worker-a", GPUCount: 4},
 	}
-	run(t, m)
+	cluster.podLists, cluster.namespaceReads = nil, 0
+	stop := runWithInterval(t, m, time.Hour)
 	waitTask(t, db, first.ID, func(t task.Task) bool { return t.Phase == task.Starting })
 	waitTask(t, db, second.ID, func(t task.Task) bool { return t.Status == task.Running && t.Reason == "POD_TERMINATING" })
 	wait(t, func() bool { return overview(t, m).Cluster.State == "live" })
+	stop()
+	if !slices.Equal(cluster.podLists, []string{""}) || cluster.namespaceReads != 1 {
+		t.Fatalf("expected one namespace verification and one shared Pod list, got namespaces=%d lists=%q",
+			cluster.namespaceReads, cluster.podLists)
+	}
 	nodes := overview(t, m).Cluster.Nodes
 	if *nodes[0].Allocated != 4 || *nodes[1].Allocated != 2 {
 		t.Fatalf("incorrect allocation: %d, %d", *nodes[0].Allocated, *nodes[1].Allocated)
@@ -545,6 +614,7 @@ func TestOverviewReportsStatusAndBoundNonterminalGPUUsage(t *testing.T) {
 	cluster.mu.Lock()
 	cluster.pods[0].WorkerRunning = true
 	cluster.mu.Unlock()
+	run(t, m)
 	waitTask(t, db, first.ID, func(t task.Task) bool { return t.Status == task.Running })
 
 	cluster.mu.Lock()
@@ -587,11 +657,16 @@ func overview(t *testing.T, m *task.Manager) task.Overview {
 
 func run(t *testing.T, m *task.Manager) func() {
 	t.Helper()
+	return runWithInterval(t, m, 150*time.Millisecond)
+}
+
+func runWithInterval(t *testing.T, m *task.Manager, interval time.Duration) func() {
+	t.Helper()
 	ctx, cancel := context.WithCancel(context.Background())
 	done := make(chan struct{})
 	go func() {
 		defer close(done)
-		m.Run(ctx, 150*time.Millisecond)
+		m.Run(ctx, interval)
 	}()
 	stop := func() { cancel(); <-done }
 	t.Cleanup(stop)

@@ -1,6 +1,6 @@
 import { useCallback, useEffect, useRef, useState } from 'react'
 import { createRoot } from 'react-dom/client'
-import { request, submitTask } from './api'
+import { changeTask, request, submitTask } from './api'
 import './style.css'
 
 const draftKey = 'mini-ai.pending-submission'
@@ -10,7 +10,9 @@ const statuses = {
   QUEUED: '排队中',
   RUNNING: '进行中',
   FINISHING: '进行中',
+  CANCELING: '取消中',
   COMPLETED: '已完成',
+  CANCELED: '已取消',
   FAILED: '失败',
 }
 const reasons = {
@@ -22,6 +24,11 @@ const reasons = {
   JOB_CREATE_UNCONFIRMED: '尚无法确认 Job 已创建',
   JOB_REJECTED: '集群拒绝创建 Job',
   GPU_REQUEST_EXCEEDS_CAPACITY: '超过单节点 GPU 容量',
+}
+const actionErrors = {
+  TASK_NOT_FOUND: '任务已不存在。',
+  TASK_STATE_CONFLICT: '当前任务状态无法执行该操作。',
+  CLUSTER_MISMATCH: '当前集群与任务记录不匹配。',
 }
 const timeFormat = new Intl.DateTimeFormat('zh-CN', {
   month: '2-digit',
@@ -88,7 +95,49 @@ function NodeCard({ node }) {
   )
 }
 
-function TaskList({ tasks, nodes, selected, loaded }) {
+function TaskActions({ task, refresh }) {
+  const active = useRef(false)
+  const [busy, setBusy] = useState(false)
+  const [feedback, setFeedback] = useState(null)
+  const terminal = ['COMPLETED', 'CANCELED', 'FAILED'].includes(task.status)
+  const canCancel = !terminal && task.phase !== 'CANCELING'
+  const canComplete = task.status === 'RUNNING' && !task.phase &&
+    !['POD_TERMINATING', 'JOB_MISSING', 'JOB_NAME_CONFLICT'].includes(task.reason)
+
+  async function act(action) {
+    if (active.current) return
+    active.current = true
+    setBusy(true)
+    setFeedback(null)
+    try {
+      await changeTask(task.task_id, action)
+      setFeedback({ text: action === 'complete' ? '完成信号已受理，等待任务结果。' : '取消请求已受理。' })
+    } catch (error) {
+      setFeedback({
+        error: true,
+        text: actionErrors[error.code] || '暂时无法确认操作结果，可以重试。',
+      })
+    } finally {
+      await refresh()
+      active.current = false
+      setBusy(false)
+    }
+  }
+
+  return (
+    <>
+      <div className="task-actions">
+        {canComplete && <button type="button" disabled={busy} onClick={() => act('complete')}>提前完成</button>}
+        {canCancel && <button type="button" disabled={busy} onClick={() => act('cancel')}>取消</button>}
+      </div>
+      {feedback && (feedback.error || (!terminal && task.phase !== 'CANCELING')) && (
+        <p className={`notice${feedback.error ? ' error' : ''}`} role="status">{feedback.text}</p>
+      )}
+    </>
+  )
+}
+
+function TaskList({ tasks, nodes, selected, loaded, refresh }) {
   const nodeLabels = new Map(nodes.map((node) => [node.name, node.label]))
   return (
     <section className="panel task-panel" aria-labelledby="tasks-heading">
@@ -102,7 +151,7 @@ function TaskList({ tasks, nodes, selected, loaded }) {
         <div className="table-wrap">
           <table>
             <thead>
-              <tr><th scope="col">任务</th><th scope="col">GPU</th><th scope="col">状态</th><th scope="col">节点</th><th scope="col">时间</th></tr>
+              <tr><th scope="col">任务</th><th scope="col">GPU</th><th scope="col">状态</th><th scope="col">节点</th><th scope="col">时间</th><th scope="col">操作</th></tr>
             </thead>
             <tbody>
               {tasks.map((task) => (
@@ -110,7 +159,7 @@ function TaskList({ tasks, nodes, selected, loaded }) {
                   <td><strong>{task.name}</strong><code>{task.task_id}</code></td>
                   <td className="gpu-cell">{task.gpu_count}</td>
                   <td>
-                    <span className={`status ${task.status.toLowerCase()}`}>
+                    <span className={`status ${task.phase === 'CANCELING' ? 'canceling' : task.status.toLowerCase()}`}>
                       {task.reason === 'GPU_REQUEST_EXCEEDS_CAPACITY'
                         ? '无法执行'
                         : statuses[task.phase || task.status] || task.status}
@@ -124,8 +173,10 @@ function TaskList({ tasks, nodes, selected, loaded }) {
                   <td className="timestamps">
                     <span>提交 {formatTime(task.submitted_at)}</span>
                     {task.started_at && <span>启动 {formatTime(task.started_at)}</span>}
+                    {task.cancel_requested_at && <span>请求取消 {formatTime(task.cancel_requested_at)}</span>}
                     {task.finished_at && <span>结束 {formatTime(task.finished_at)}</span>}
                   </td>
+                  <td><TaskActions task={task} refresh={refresh} /></td>
                 </tr>
               ))}
             </tbody>
@@ -158,6 +209,11 @@ function App() {
     return refreshing.current
   }, [])
 
+  const refreshAfterAction = useCallback(async () => {
+    if (refreshing.current) await refreshing.current
+    await refresh()
+  }, [refresh])
+
   useEffect(() => {
     refresh()
     const timer = setInterval(refresh, 2000)
@@ -185,8 +241,7 @@ function App() {
           setName('')
           setSelected(task.task_id)
           setNotice({ text: '任务已受理，可在下方查看状态。', id: task.task_id })
-          if (refreshing.current) await refreshing.current
-          await refresh()
+          await refreshAfterAction()
           return
         } catch (error) {
           if (error.retryable === false) {
@@ -255,7 +310,8 @@ function App() {
           </div>
         </section>
       </div>
-      <TaskList tasks={overview?.tasks ?? []} nodes={cluster?.nodes ?? []} selected={selected} loaded={overview != null} />
+      <TaskList tasks={overview?.tasks ?? []} nodes={cluster?.nodes ?? []} selected={selected}
+        loaded={overview != null} refresh={refreshAfterAction} />
     </main>
   )
 }

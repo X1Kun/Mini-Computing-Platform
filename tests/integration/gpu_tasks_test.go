@@ -32,6 +32,21 @@ import (
 const gpuResource = corev1.ResourceName("demo.example.com/gpu")
 
 func TestGPUQueueThroughAPI(t *testing.T) {
+	for _, scenario := range []struct {
+		name, action string
+		final        task.Status
+	}{
+		{name: "natural_completion", final: task.Completed},
+		{name: "early_completion", action: "complete", final: task.Completed},
+		{name: "cancellation", action: "cancel", final: task.Canceled},
+	} {
+		t.Run(scenario.name, func(t *testing.T) {
+			testGPUHandoff(t, scenario.action, scenario.final)
+		})
+	}
+}
+
+func testGPUHandoff(t *testing.T, action string, final task.Status) {
 	ctx, cancel := context.WithTimeout(context.Background(), 3*time.Minute)
 	defer cancel()
 	contextName := os.Getenv("MINI_AI_TEST_CONTEXT")
@@ -82,6 +97,11 @@ func TestGPUQueueThroughAPI(t *testing.T) {
 	})
 	path := filepath.Join(t.TempDir(), "tasks.db")
 	jobTemplate := filepath.Join("..", "..", "config", "kind", "gpu-job.yaml")
+	duration := 55
+	if action != "" {
+		duration = 180
+		contextName = useRestrictedAccount(t, ctx, config, core, ns.Name, workers)
+	}
 	cluster, err := kube.New(kube.Config{
 		Context: contextName, Namespace: ns.Name, WorkerNodes: []string{workers[0].Name, workers[1].Name},
 		GPUResource: string(gpuResource), TemplatePath: jobTemplate,
@@ -94,7 +114,7 @@ func TestGPUQueueThroughAPI(t *testing.T) {
 		t.Fatal(err)
 	}
 	defer db.Close()
-	server, stop := serve(ctx, task.NewManager(db, cluster, ns.Name, workers, 55))
+	server, stop := serve(ctx, task.NewManager(db, cluster, ns.Name, workers, duration))
 	defer stop()
 
 	a := submit(t, ctx, server, "four", 4, http.StatusCreated, http.StatusAccepted)
@@ -105,12 +125,14 @@ func TestGPUQueueThroughAPI(t *testing.T) {
 
 	// The same API uses one duration for all tasks. Stagger start times so
 	// B remains occupied after A's natural completion.
-	timer := time.NewTimer(max(0, time.Until(aRunning.StartedAt.Add(14*time.Second))))
-	defer timer.Stop()
-	select {
-	case <-ctx.Done():
-		t.Fatal(ctx.Err())
-	case <-timer.C:
+	if action == "" {
+		timer := time.NewTimer(max(0, time.Until(aRunning.StartedAt.Add(14*time.Second))))
+		defer timer.Stop()
+		select {
+		case <-ctx.Done():
+			t.Fatal(ctx.Err())
+		case <-timer.C:
+		}
 	}
 
 	b := submit(t, ctx, server, "two", 2, http.StatusCreated, http.StatusAccepted)
@@ -148,7 +170,24 @@ func TestGPUQueueThroughAPI(t *testing.T) {
 	}
 	t.Logf("1-GPU task %s is queued, Pod UID %s", c.ID, waiting.UID)
 
-	waitForTask(t, ctx, server, a.ID, func(t task.Task) bool { return t.Status == task.Completed && t.FinishedAt != nil })
+	var actionPath string
+	if action != "" {
+		actionPath = "/api/tasks/" + a.ID + "/" + action
+		var accepted task.Task
+		httpJSON(t, ctx, server, "POST", actionPath, "", "", &accepted, http.StatusAccepted)
+		if accepted.ID != a.ID || (final == task.Canceled && accepted.CancelRequestedAt == nil) {
+			t.Fatalf("unexpected action response: %+v", accepted)
+		}
+	}
+	archived := waitForTask(t, ctx, server, a.ID, func(t task.Task) bool { return t.Status == final && t.FinishedAt != nil })
+	if actionPath != "" {
+		var repeated task.Task
+		httpJSON(t, ctx, server, "POST", actionPath, "", "", &repeated, http.StatusOK)
+		if repeated.ID != a.ID || repeated.Status != final || repeated.FinishedAt == nil ||
+			!repeated.FinishedAt.Equal(*archived.FinishedAt) {
+			t.Fatalf("repeat changed terminal action result: %+v", repeated)
+		}
+	}
 	waitForTask(t, ctx, server, c.ID, func(t task.Task) bool { return t.Status == task.Running && t.Node == workers[0].Name })
 	running := jobPod(t, ctx, core, ns.Name, jobUIDs[c.ID])
 	other := jobPod(t, ctx, core, ns.Name, jobUIDs[b.ID])
@@ -164,9 +203,9 @@ func TestGPUQueueThroughAPI(t *testing.T) {
 	}); err != nil {
 		t.Fatalf("overview did not converge to allocations A=1, B=2: %v", err)
 	}
-	t.Logf("after natural completion, original Pod %s runs on %s while B stays occupied", running.UID, running.Spec.NodeName)
+	t.Logf("after the task reached %s, original Pod %s runs on %s while B stays occupied", final, running.UID, running.Spec.NodeName)
 
-	if replay := submit(t, ctx, server, "four", 4, http.StatusOK); replay.ID != a.ID || replay.Status != task.Completed {
+	if replay := submit(t, ctx, server, "four", 4, http.StatusOK); replay.ID != a.ID || replay.Status != final {
 		t.Fatalf("terminal replay returned %+v", replay)
 	}
 	stop()
@@ -178,15 +217,18 @@ func TestGPUQueueThroughAPI(t *testing.T) {
 		t.Fatal(err)
 	}
 	defer reopened.Close()
-	restarted, stopRestarted := serve(ctx, task.NewManager(reopened, cluster, ns.Name, workers, 55))
+	restarted, stopRestarted := serve(ctx, task.NewManager(reopened, cluster, ns.Name, workers, duration))
 	defer stopRestarted()
-	waitForTask(t, ctx, restarted, a.ID, func(t task.Task) bool { return t.Status == task.Completed })
+	waitForTask(t, ctx, restarted, a.ID, func(t task.Task) bool { return t.Status == final })
 	retained, err := batch.Jobs(ns.Name).Get(ctx, "task-"+a.ID, metav1.GetOptions{})
 	if err != nil {
 		t.Fatal(err)
 	}
 	if string(retained.UID) != jobUIDs[a.ID] {
 		t.Fatalf("terminal Job identity changed after API restart: %s", retained.UID)
+	}
+	if final == task.Canceled && (retained.Spec.Suspend == nil || !*retained.Spec.Suspend) {
+		t.Fatal("canceled Job was not retained in its suspended state")
 	}
 }
 
