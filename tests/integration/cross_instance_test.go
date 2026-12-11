@@ -43,8 +43,13 @@ func testConcurrentSubmissions(t *testing.T, binary string, capacity bool) {
 	defer cancel()
 	fixture := newKindFixture(t, ctx)
 	path := filepath.Join(t.TempDir(), "tasks.db")
-	a := startAPI(t, fixture, binary, path, "a", fixture.context, "")
-	b := startAPI(t, fixture, binary, path, "b", fixture.context, "")
+	contextName, kubeconfig := fixture.context, ""
+	if integrationMode() == "informer" {
+		contextName = "mini-ai-api"
+		kubeconfig, _ = restrictedAccount(t, ctx, fixture, contextName, "")
+	}
+	a := startAPI(t, fixture, binary, path, "a", contextName, kubeconfig)
+	b := startAPI(t, fixture, binary, path, "b", contextName, kubeconfig)
 	waitForLiveAPIs(t, ctx, a, b)
 	db := openIntegrationDB(t, ctx, path)
 	apis := []*apiProcess{a, b}

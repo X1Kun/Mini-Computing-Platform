@@ -38,7 +38,12 @@ func TestGPUProfilePacksTwoBeforeFour(t *testing.T) {
 	defer cancel()
 	fixture := newKindFixture(t, ctx)
 	path := filepath.Join(t.TempDir(), "tasks.db")
-	api := startAPI(t, fixture, binary, path, "binpack", fixture.context, "")
+	contextName, kubeconfig := fixture.context, ""
+	if integrationMode() == "informer" {
+		contextName = "mini-ai-api"
+		kubeconfig, _ = restrictedAccount(t, ctx, fixture, contextName, "")
+	}
+	api := startAPI(t, fixture, binary, path, "binpack", contextName, kubeconfig)
 	waitForLiveAPIs(t, ctx, api)
 	db := openIntegrationDB(t, ctx, path)
 
@@ -157,6 +162,8 @@ func testGPUHandoff(t *testing.T, action string, final task.Status) {
 	contextName := fixture.context
 	if action != "" {
 		duration = 180
+	}
+	if action != "" || integrationMode() == "informer" {
 		kubeconfig, _ := restrictedAccount(t, ctx, fixture, "mini-ai-api", "")
 		t.Setenv("KUBECONFIG", kubeconfig)
 		contextName = "mini-ai-api"
@@ -174,7 +181,7 @@ func testGPUHandoff(t *testing.T, action string, final task.Status) {
 		t.Fatal(err)
 	}
 	defer db.Close()
-	server, stop := serve(ctx, task.NewManager(db, cluster, ns, workers, duration))
+	server, stop := serve(ctx, task.NewManager(db, cluster, ns, workers, duration), cluster)
 	defer stop()
 
 	baseURL := server.URL
@@ -278,7 +285,7 @@ func testGPUHandoff(t *testing.T, action string, final task.Status) {
 		t.Fatal(err)
 	}
 	defer reopened.Close()
-	restarted, stopRestarted := serve(ctx, task.NewManager(reopened, cluster, ns, workers, duration))
+	restarted, stopRestarted := serve(ctx, task.NewManager(reopened, cluster, ns, workers, duration), cluster)
 	defer stopRestarted()
 	waitForTask(t, ctx, restarted.URL, a.ID, func(t task.Task) bool { return t.Status == final })
 	retained, err := batch.Jobs(ns).Get(ctx, "task-"+a.ID, metav1.GetOptions{})
@@ -293,11 +300,15 @@ func testGPUHandoff(t *testing.T, action string, final task.Status) {
 	}
 }
 
-func serve(parent context.Context, manager *task.Manager) (*httptest.Server, func()) {
+func serve(parent context.Context, manager *task.Manager, cluster *kube.Client) (*httptest.Server, func()) {
 	ctx, cancel := context.WithCancel(parent)
 	done := make(chan struct{})
 	go func() {
 		defer close(done)
+		if integrationMode() == "informer" {
+			manager.RunInformer(ctx, cluster.WatchCache(), 2*time.Second, 30*time.Second)
+			return
+		}
 		manager.Run(ctx, 500*time.Millisecond)
 	}()
 	server := httptest.NewServer(httpapi.New(manager))

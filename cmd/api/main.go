@@ -41,8 +41,13 @@ func run() error {
 	database := flag.String("db", "data/tasks.db", "local SQLite database path")
 	listen := flag.String("listen", "127.0.0.1:8080", "API listen address")
 	duration := flag.Int("duration", 30, "simulated run time in positive whole seconds")
+	reconcileMode := flag.String("reconcile-mode", "poll", "background reconciliation mode (poll or informer)")
+	metricsPath := flag.String("kube-request-log", "", "write Kubernetes request attempt timestamps to a local JSON Lines file")
 	flag.Parse()
 
+	if *reconcileMode != "poll" && *reconcileMode != "informer" {
+		return errors.New("reconcile-mode must be poll or informer")
+	}
 	if *duration <= 0 || workerA.Capacity <= 0 || workerB.Capacity <= 0 || workerA.Name == "" ||
 		workerB.Name == "" || workerA.Name == workerB.Name || config.Namespace == "" || config.GPUResource == "" || *database == "" {
 		return errors.New("the simulation duration and capacities must be positive, the worker names must be distinct, and the database, namespace and GPU resource are required")
@@ -59,6 +64,15 @@ func run() error {
 	}
 	defer db.Close()
 
+	if *metricsPath != "" {
+		metrics, err := openRequestLog(*metricsPath)
+		if err != nil {
+			return err
+		}
+		defer metrics.Close()
+		config.WrapTransport = metrics.wrap
+	}
+
 	cluster, err := kube.New(config)
 	if err != nil {
 		return err
@@ -68,6 +82,10 @@ func run() error {
 	done := make(chan struct{})
 	go func() {
 		defer close(done)
+		if *reconcileMode == "informer" {
+			manager.RunInformer(ctx, cluster.WatchCache(), 2*time.Second, 30*time.Second)
+			return
+		}
 		manager.Run(ctx, 2*time.Second)
 	}()
 	defer func() {
@@ -87,7 +105,7 @@ func run() error {
 		defer cancel()
 		shutdownResult <- server.Shutdown(shutdown)
 	}()
-	slog.Info("GPU task API started", "address", *listen, "context", config.Context, "namespace", config.Namespace)
+	slog.Info("GPU task API started", "address", *listen, "context", config.Context, "namespace", config.Namespace, "reconcile_mode", *reconcileMode)
 	if err := server.ListenAndServe(); !errors.Is(err, http.ErrServerClosed) {
 		return fmt.Errorf("serve HTTP API: %w", err)
 	}

@@ -24,6 +24,7 @@ type Manager struct {
 	namespaceVerification chan struct{}
 	snapshotMu            sync.RWMutex
 	snapshot              Snapshot
+	snapshotFromWatch     bool
 }
 
 func NewManager(store Store, cluster Cluster, namespace string, workers []Worker, durationSeconds int) *Manager {
@@ -130,7 +131,7 @@ func (m *Manager) syncCluster(ctx context.Context) error {
 			slog.Warn("task reconciliation deferred", "task_id", t.ID, "error", err)
 		}
 	}
-	m.archiveTerminalJobs(ctx, round.terminalJobs, clusterErr == nil)
+	m.archiveTerminalJobs(ctx, round.terminalJobs, clusterErr == nil, nil)
 	if clusterErr != nil {
 		return clusterErr
 	}
