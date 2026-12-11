@@ -17,7 +17,6 @@ wait_for_gpu_capacity() {
       last_snapshot=$snapshot
       if nodes_have_expected_gpu <<< "$snapshot"; then
         show_gpu_nodes <<< "$snapshot"
-        printf 'Cluster %s is ready. Namespace %s is Active.\n' "$CLUSTER_NAME" "$TASK_NAMESPACE"
         return 0
       fi
     fi
@@ -52,3 +51,6 @@ kube wait --for=jsonpath='{.status.phase}'=Active "namespace/$TASK_NAMESPACE" --
 advertise_gpu "$NODE_A" "$GPU_A"
 advertise_gpu "$NODE_B" "$GPU_B"
 wait_for_gpu_capacity
+kube apply -k "$ROOT_DIR/config/kind/gpu-scheduler"
+kube --namespace kube-system --request-timeout=95s rollout status deployment/mini-ai-gpu-scheduler --timeout=90s
+printf 'Cluster %s is ready. Namespace %s is Active. GPU scheduler gpu-binpack is ready.\n' "$CLUSTER_NAME" "$TASK_NAMESPACE"

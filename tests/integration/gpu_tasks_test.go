@@ -26,10 +26,50 @@ import (
 	"k8s.io/apimachinery/pkg/util/wait"
 	batchclient "k8s.io/client-go/kubernetes/typed/batch/v1"
 	coreclient "k8s.io/client-go/kubernetes/typed/core/v1"
+	"k8s.io/client-go/rest"
 	"k8s.io/client-go/tools/clientcmd"
 )
 
 const gpuResource = corev1.ResourceName("demo.example.com/gpu")
+
+func TestGPUProfilePacksTwoBeforeFour(t *testing.T) {
+	binary := buildAPI(t)
+	ctx, cancel := context.WithTimeout(context.Background(), 3*time.Minute)
+	defer cancel()
+	fixture := newKindFixture(t, ctx)
+	path := filepath.Join(t.TempDir(), "tasks.db")
+	api := startAPI(t, fixture, binary, path, "binpack", fixture.context, "")
+	waitForLiveAPIs(t, ctx, api)
+	db := openIntegrationDB(t, ctx, path)
+
+	for _, scenario := range []struct {
+		key  string
+		gpus int
+		node string
+	}{
+		{key: "two-first", gpus: 2, node: fixture.workers[1].Name},
+		{key: "four-second", gpus: 4, node: fixture.workers[0].Name},
+	} {
+		submitted := retrySubmission(ctx, api.url, scenario.key, scenario.key, scenario.gpus)
+		if submitted.err != nil {
+			t.Fatal(submitted.err)
+		}
+		running := waitForTask(t, ctx, api.url, submitted.task.ID, func(row task.Task) bool {
+			return row.Status == task.Running
+		})
+		row, err := db.Get(ctx, submitted.task.ID)
+		if err != nil {
+			t.Fatal(err)
+		}
+		pod := jobPod(t, ctx, fixture.core, fixture.namespace, row.JobUID)
+		if running.Node != scenario.node || pod.Spec.NodeName != scenario.node || pod.Spec.SchedulerName != "gpu-binpack" {
+			t.Fatalf("expected %d-GPU task on %s through gpu-binpack, got task node=%q Pod node=%q scheduler=%q",
+				scenario.gpus, scenario.node, running.Node, pod.Spec.NodeName, pod.Spec.SchedulerName)
+		}
+		t.Logf("%d-GPU task %s uses scheduler %s and runs on %s, Pod UID %s",
+			scenario.gpus, submitted.task.ID, pod.Spec.SchedulerName, running.Node, pod.UID)
+	}
+}
 
 func TestGPUQueueThroughAPI(t *testing.T) {
 	for _, scenario := range []struct {
@@ -46,9 +86,17 @@ func TestGPUQueueThroughAPI(t *testing.T) {
 	}
 }
 
-func testGPUHandoff(t *testing.T, action string, final task.Status) {
-	ctx, cancel := context.WithTimeout(context.Background(), 3*time.Minute)
-	defer cancel()
+type kindFixture struct {
+	context   string
+	config    *rest.Config
+	core      coreclient.CoreV1Interface
+	batch     batchclient.BatchV1Interface
+	workers   []task.Worker
+	namespace string
+}
+
+func newKindFixture(t *testing.T, ctx context.Context) kindFixture {
+	t.Helper()
 	contextName := os.Getenv("MINI_AI_TEST_CONTEXT")
 	if contextName == "" {
 		contextName = "kind-mini-ai"
@@ -75,7 +123,8 @@ func testGPUHandoff(t *testing.T, action string, final task.Status) {
 		t.Fatal(err)
 	}
 	t.Cleanup(func() {
-		cleanup, cancel := context.WithTimeout(context.Background(), 45*time.Second)
+		// The namespace controller removes the full workload before releasing the namespace.
+		cleanup, cancel := context.WithTimeout(context.Background(), 2*time.Minute)
 		defer cancel()
 		uid := ns.UID
 		err := core.Namespaces().Delete(cleanup, ns.Name, metav1.DeleteOptions{
@@ -85,25 +134,36 @@ func testGPUHandoff(t *testing.T, action string, final task.Status) {
 			t.Errorf("remove test namespace %s: %v", ns.Name, err)
 			return
 		}
-		if err := wait.PollUntilContextCancel(cleanup, time.Second, true, func(ctx context.Context) (bool, error) {
-			_, err := core.Namespaces().Get(ctx, ns.Name, metav1.GetOptions{})
-			if apierrors.IsNotFound(err) {
-				return true, nil
-			}
-			return false, err
+		var lastErr error
+		if err := wait.PollUntilContextCancel(cleanup, 2*time.Second, true, func(ctx context.Context) (bool, error) {
+			read, cancel := context.WithTimeout(ctx, 10*time.Second)
+			defer cancel()
+			_, lastErr = core.Namespaces().Get(read, ns.Name, metav1.GetOptions{})
+			return apierrors.IsNotFound(lastErr), nil
 		}); err != nil {
-			t.Errorf("wait for test namespace %s to be removed: %v", ns.Name, err)
+			t.Errorf("wait for test namespace %s to be removed: %v (last read: %v)", ns.Name, err, lastErr)
 		}
 	})
+	return kindFixture{context: contextName, config: config, core: core, batch: batch, workers: workers, namespace: ns.Name}
+}
+
+func testGPUHandoff(t *testing.T, action string, final task.Status) {
+	ctx, cancel := context.WithTimeout(context.Background(), 3*time.Minute)
+	defer cancel()
+	fixture := newKindFixture(t, ctx)
 	path := filepath.Join(t.TempDir(), "tasks.db")
 	jobTemplate := filepath.Join("..", "..", "config", "kind", "gpu-job.yaml")
 	duration := 55
+	contextName := fixture.context
 	if action != "" {
 		duration = 180
-		contextName = useRestrictedAccount(t, ctx, config, core, ns.Name, workers)
+		kubeconfig, _ := restrictedAccount(t, ctx, fixture, "mini-ai-api", "")
+		t.Setenv("KUBECONFIG", kubeconfig)
+		contextName = "mini-ai-api"
 	}
+	workers, core, batch, ns := fixture.workers, fixture.core, fixture.batch, fixture.namespace
 	cluster, err := kube.New(kube.Config{
-		Context: contextName, Namespace: ns.Name, WorkerNodes: []string{workers[0].Name, workers[1].Name},
+		Context: contextName, Namespace: ns, WorkerNodes: []string{workers[0].Name, workers[1].Name},
 		GPUResource: string(gpuResource), TemplatePath: jobTemplate,
 	})
 	if err != nil {
@@ -114,11 +174,12 @@ func testGPUHandoff(t *testing.T, action string, final task.Status) {
 		t.Fatal(err)
 	}
 	defer db.Close()
-	server, stop := serve(ctx, task.NewManager(db, cluster, ns.Name, workers, duration))
+	server, stop := serve(ctx, task.NewManager(db, cluster, ns, workers, duration))
 	defer stop()
 
-	a := submit(t, ctx, server, "four", 4, http.StatusCreated, http.StatusAccepted)
-	aRunning := waitForTask(t, ctx, server, a.ID, func(t task.Task) bool {
+	baseURL := server.URL
+	a := submit(t, ctx, baseURL, "four", 4, http.StatusCreated, http.StatusAccepted)
+	aRunning := waitForTask(t, ctx, baseURL, a.ID, func(t task.Task) bool {
 		return t.Status == task.Running && t.Node == workers[0].Name && t.StartedAt != nil
 	})
 	t.Logf("4-GPU task %s running on %s", a.ID, aRunning.Node)
@@ -135,14 +196,14 @@ func testGPUHandoff(t *testing.T, action string, final task.Status) {
 		}
 	}
 
-	b := submit(t, ctx, server, "two", 2, http.StatusCreated, http.StatusAccepted)
-	waitForTask(t, ctx, server, b.ID, func(t task.Task) bool {
+	b := submit(t, ctx, baseURL, "two", 2, http.StatusCreated, http.StatusAccepted)
+	waitForTask(t, ctx, baseURL, b.ID, func(t task.Task) bool {
 		return t.Status == task.Running && t.Node == workers[1].Name
 	})
 	t.Logf("2-GPU task %s running on %s", b.ID, workers[1].Name)
 
-	c := submit(t, ctx, server, "one", 1, http.StatusCreated, http.StatusAccepted)
-	waitForTask(t, ctx, server, c.ID, func(t task.Task) bool {
+	c := submit(t, ctx, baseURL, "one", 1, http.StatusCreated, http.StatusAccepted)
+	waitForTask(t, ctx, baseURL, c.ID, func(t task.Task) bool {
 		return t.Status == task.Queued && t.Phase == "" && t.Reason == "Unschedulable" && t.Node == ""
 	})
 	jobUIDs := make(map[string]string)
@@ -151,7 +212,7 @@ func testGPUHandoff(t *testing.T, action string, final task.Status) {
 		if err != nil {
 			t.Fatal(err)
 		}
-		job, err := batch.Jobs(ns.Name).Get(ctx, row.JobName, metav1.GetOptions{})
+		job, err := batch.Jobs(ns).Get(ctx, row.JobName, metav1.GetOptions{})
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -164,7 +225,7 @@ func testGPUHandoff(t *testing.T, action string, final task.Status) {
 		jobUIDs[submitted.ID] = row.JobUID
 	}
 
-	waiting := jobPod(t, ctx, core, ns.Name, jobUIDs[c.ID])
+	waiting := jobPod(t, ctx, core, ns, jobUIDs[c.ID])
 	if waiting.Spec.NodeName != "" || !unschedulable(waiting) {
 		t.Fatalf("expected unbound Unschedulable Pod: %s %+v", waiting.Spec.NodeName, waiting.Status.Conditions)
 	}
@@ -174,30 +235,30 @@ func testGPUHandoff(t *testing.T, action string, final task.Status) {
 	if action != "" {
 		actionPath = "/api/tasks/" + a.ID + "/" + action
 		var accepted task.Task
-		httpJSON(t, ctx, server, "POST", actionPath, "", "", &accepted, http.StatusAccepted)
+		httpJSON(t, ctx, baseURL, "POST", actionPath, "", "", &accepted, http.StatusAccepted)
 		if accepted.ID != a.ID || (final == task.Canceled && accepted.CancelRequestedAt == nil) {
 			t.Fatalf("unexpected action response: %+v", accepted)
 		}
 	}
-	archived := waitForTask(t, ctx, server, a.ID, func(t task.Task) bool { return t.Status == final && t.FinishedAt != nil })
+	archived := waitForTask(t, ctx, baseURL, a.ID, func(t task.Task) bool { return t.Status == final && t.FinishedAt != nil })
 	if actionPath != "" {
 		var repeated task.Task
-		httpJSON(t, ctx, server, "POST", actionPath, "", "", &repeated, http.StatusOK)
+		httpJSON(t, ctx, baseURL, "POST", actionPath, "", "", &repeated, http.StatusOK)
 		if repeated.ID != a.ID || repeated.Status != final || repeated.FinishedAt == nil ||
 			!repeated.FinishedAt.Equal(*archived.FinishedAt) {
 			t.Fatalf("repeat changed terminal action result: %+v", repeated)
 		}
 	}
-	waitForTask(t, ctx, server, c.ID, func(t task.Task) bool { return t.Status == task.Running && t.Node == workers[0].Name })
-	running := jobPod(t, ctx, core, ns.Name, jobUIDs[c.ID])
-	other := jobPod(t, ctx, core, ns.Name, jobUIDs[b.ID])
+	waitForTask(t, ctx, baseURL, c.ID, func(t task.Task) bool { return t.Status == task.Running && t.Node == workers[0].Name })
+	running := jobPod(t, ctx, core, ns, jobUIDs[c.ID])
+	other := jobPod(t, ctx, core, ns, jobUIDs[b.ID])
 	if running.UID != waiting.UID || running.Spec.NodeName != workers[0].Name || !workerRunning(running) ||
 		other.Spec.NodeName != workers[1].Name || !workerRunning(other) {
 		t.Fatalf("handoff did not preserve the waiting Pod UID or the 2-GPU worker: A=%s/%s B=%s/%s",
 			running.UID, running.Status.Phase, other.UID, other.Status.Phase)
 	}
 	if err := wait.PollUntilContextTimeout(ctx, 200*time.Millisecond, 5*time.Second, true, func(ctx context.Context) (bool, error) {
-		overview := getOverview(t, ctx, server)
+		overview := getOverview(t, ctx, baseURL)
 		return overview.Cluster.State == "live" && allocation(overview, workers[0].Name) == 1 &&
 			allocation(overview, workers[1].Name) == 2, nil
 	}); err != nil {
@@ -205,7 +266,7 @@ func testGPUHandoff(t *testing.T, action string, final task.Status) {
 	}
 	t.Logf("after the task reached %s, original Pod %s runs on %s while B stays occupied", final, running.UID, running.Spec.NodeName)
 
-	if replay := submit(t, ctx, server, "four", 4, http.StatusOK); replay.ID != a.ID || replay.Status != final {
+	if replay := submit(t, ctx, baseURL, "four", 4, http.StatusOK); replay.ID != a.ID || replay.Status != final {
 		t.Fatalf("terminal replay returned %+v", replay)
 	}
 	stop()
@@ -217,10 +278,10 @@ func testGPUHandoff(t *testing.T, action string, final task.Status) {
 		t.Fatal(err)
 	}
 	defer reopened.Close()
-	restarted, stopRestarted := serve(ctx, task.NewManager(reopened, cluster, ns.Name, workers, duration))
+	restarted, stopRestarted := serve(ctx, task.NewManager(reopened, cluster, ns, workers, duration))
 	defer stopRestarted()
-	waitForTask(t, ctx, restarted, a.ID, func(t task.Task) bool { return t.Status == final })
-	retained, err := batch.Jobs(ns.Name).Get(ctx, "task-"+a.ID, metav1.GetOptions{})
+	waitForTask(t, ctx, restarted.URL, a.ID, func(t task.Task) bool { return t.Status == final })
+	retained, err := batch.Jobs(ns).Get(ctx, "task-"+a.ID, metav1.GetOptions{})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -284,53 +345,64 @@ func assertIdle(t *testing.T, ctx context.Context, core coreclient.CoreV1Interfa
 	}
 }
 
-func submit(t *testing.T, ctx context.Context, server *httptest.Server, key string, gpu int, expected ...int) task.Task {
+func submit(t *testing.T, ctx context.Context, baseURL string, key string, gpu int, expected ...int) task.Task {
 	t.Helper()
 	payload := fmt.Sprintf(`{"name":"%s GPU integration","gpu_count":%d}`, key, gpu)
 	var result task.Task
-	httpJSON(t, ctx, server, "POST", "/api/tasks", key, payload, &result, expected...)
+	httpJSON(t, ctx, baseURL, "POST", "/api/tasks", key, payload, &result, expected...)
 	if result.ID == "" {
 		t.Fatal("submission response did not include a task ID")
 	}
 	return result
 }
 
-func getOverview(t *testing.T, ctx context.Context, server *httptest.Server) task.Overview {
+func getOverview(t *testing.T, ctx context.Context, baseURL string) task.Overview {
 	t.Helper()
 	var result task.Overview
-	httpJSON(t, ctx, server, "GET", "/api/overview", "", "", &result, http.StatusOK)
+	httpJSON(t, ctx, baseURL, "GET", "/api/overview", "", "", &result, http.StatusOK)
 	return result
 }
 
-func httpJSON(t *testing.T, ctx context.Context, server *httptest.Server, method, path, key, body string, result any, expected ...int) {
+func httpJSON(t *testing.T, ctx context.Context, baseURL string, method, path, key, body string, result any, expected ...int) {
 	t.Helper()
-	req, err := http.NewRequestWithContext(ctx, method, server.URL+path, bytes.NewBufferString(body))
+	status, payload, err := requestJSON(ctx, baseURL, method, path, key, body)
 	if err != nil {
+		t.Fatalf("%s %s: %v", method, path, err)
+	}
+	if !slices.Contains(expected, status) {
+		t.Fatalf("%s %s returned %d, expected one of %v: %s", method, path, status, expected, payload)
+	}
+	if err := json.Unmarshal(payload, result); err != nil {
 		t.Fatal(err)
+	}
+}
+
+func requestJSON(ctx context.Context, baseURL, method, path, key, body string) (int, []byte, error) {
+	req, err := http.NewRequestWithContext(ctx, method, baseURL+path, bytes.NewBufferString(body))
+	if err != nil {
+		return 0, nil, err
 	}
 	if key != "" {
 		req.Header.Set("Idempotency-Key", key)
 		req.Header.Set("Content-Type", "application/json")
 	}
-	res, err := server.Client().Do(req)
+	res, err := http.DefaultClient.Do(req)
 	if err != nil {
-		t.Fatal(err)
+		return 0, nil, err
 	}
 	defer res.Body.Close()
-	if !slices.Contains(expected, res.StatusCode) {
-		payload, _ := io.ReadAll(res.Body)
-		t.Fatalf("%s %s returned %d, expected one of %v: %s", method, path, res.StatusCode, expected, payload)
-	}
-	if err := json.NewDecoder(res.Body).Decode(result); err != nil {
-		t.Fatal(err)
-	}
+	payload, err := io.ReadAll(res.Body)
+	return res.StatusCode, payload, err
 }
 
-func waitForTask(t *testing.T, ctx context.Context, server *httptest.Server, id string, accept func(task.Task) bool) task.Task {
+func waitForTask(t *testing.T, ctx context.Context, baseURL string, id string, accept func(task.Task) bool) task.Task {
 	t.Helper()
 	var latest task.Task
+	var lastErr error
 	err := wait.PollUntilContextTimeout(ctx, 400*time.Millisecond, 85*time.Second, true, func(ctx context.Context) (bool, error) {
-		for _, candidate := range getOverview(t, ctx, server).Tasks {
+		var overview task.Overview
+		overview, lastErr = readOverview(ctx, baseURL)
+		for _, candidate := range overview.Tasks {
 			if candidate.ID == id {
 				latest = candidate
 				return accept(latest), nil
@@ -339,9 +411,24 @@ func waitForTask(t *testing.T, ctx context.Context, server *httptest.Server, id 
 		return false, nil
 	})
 	if err != nil {
-		t.Fatalf("waiting for task %s: %v (last state: %+v)", id, err, latest)
+		t.Fatalf("waiting for task %s: %v (last state: %+v, HTTP error: %v)", id, err, latest, lastErr)
 	}
 	return latest
+}
+
+func readOverview(ctx context.Context, baseURL string) (task.Overview, error) {
+	request, cancel := context.WithTimeout(ctx, 8*time.Second)
+	defer cancel()
+	status, body, err := requestJSON(request, baseURL, http.MethodGet, "/api/overview", "", "")
+	var overview task.Overview
+	if err != nil {
+		return overview, err
+	}
+	if status != http.StatusOK {
+		return overview, fmt.Errorf("overview returned %d: %s", status, body)
+	}
+	err = json.Unmarshal(body, &overview)
+	return overview, err
 }
 
 func jobPod(t *testing.T, ctx context.Context, core coreclient.CoreV1Interface, namespace, uid string) *corev1.Pod {

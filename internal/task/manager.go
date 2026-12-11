@@ -107,37 +107,40 @@ func (m *Manager) syncCluster(ctx context.Context) error {
 		m.markStale()
 		return err
 	}
-	var pods podSnapshot
+	var round reconciliationRound
 	if clusterErr == nil {
-		pods = m.readPodSnapshot(ctx)
+		round.pods = m.readPodSnapshot(ctx)
+	}
+	if clusterErr != nil || round.pods.err != nil {
+		m.markStale()
 	}
 	for _, t := range pending {
 		if clusterErr != nil && (t.CancelRequestedAt == nil || t.CreateAttempted) {
 			continue
 		}
 		attempt, cancel := context.WithTimeout(ctx, clusterTimeout)
-		_, err := m.reconcileTask(attempt, t.ID, &pods)
+		_, err := m.reconcileTask(attempt, t.ID, &round)
 		cancel()
 		if errors.Is(err, ErrClusterMismatch) || errors.Is(err, errClusterUnavailable) {
 			clusterErr = err
+			m.markStale()
 			continue
 		}
 		if err != nil && ctx.Err() == nil {
 			slog.Warn("task reconciliation deferred", "task_id", t.ID, "error", err)
 		}
 	}
+	m.archiveTerminalJobs(ctx, round.terminalJobs, clusterErr == nil)
 	if clusterErr != nil {
-		m.markStale()
 		return clusterErr
 	}
-	if pods.err != nil {
-		m.markStale()
-		return pods.err
+	if round.pods.err != nil {
+		return round.pods.err
 	}
 
 	sample, cancel := context.WithTimeout(ctx, clusterTimeout)
 	defer cancel()
-	if err := m.refreshSnapshot(sample, binding, pods); err != nil {
+	if err := m.refreshSnapshot(sample, binding, round.pods); err != nil {
 		m.markStale()
 		return err
 	}

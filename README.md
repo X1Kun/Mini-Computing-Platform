@@ -1,6 +1,6 @@
 # Mini AI Computing Platform
 
-本地集群使用 kind、Kubernetes Job 和默认调度器。`node-a` 提供 4 张、`node-b` 提供 2 张模拟 GPU。每个 Job 的单个 Pod 申请任务所需的全部 `demo.example.com/gpu`，两台 worker 都放不下时由 Kubernetes 排队。示例 worker 可定时退出，也可收到提前完成信号后退出。平台架构见 [design.md](design.md)。
+本地集群使用 kind 和 Kubernetes Job。`node-a` 提供 4 张、`node-b` 提供 2 张模拟 GPU。GPU Job 使用 `gpu-binpack`，每个 Pod 在一台节点上申请所需的全部 `demo.example.com/gpu`。调度器先筛掉余量不足的节点，再按放入后 GPU 利用率评分，为较大的任务保留单节点容量。两台 worker 都放不下时由 Kubernetes 排队。示例 worker 可定时退出，也可收到提前完成信号后退出。 [平台架构](design.md) · [装箱配置](config/kind/gpu-scheduler/scheduler.yaml)
 
 ## 本地集群
 
@@ -16,13 +16,13 @@
 
 | 文件 | 职责 |
 | --- | --- |
-| [`up.sh`](scripts/kind/up.sh) | 创建或复用 `mini-ai`，准备命名空间，登记模拟 GPU，等待节点报告容量。 |
+| [`up.sh`](scripts/kind/up.sh) | 创建或复用 `mini-ai`，准备命名空间，登记模拟 GPU，并等待工作节点容量和 GPU 调度器就绪。 |
 | [`smoke.sh`](scripts/kind/smoke.sh) | 检查环境，加载 worker 镜像，执行 4/2/1 卡调度测试，清理本次测试的 Job。 |
 | [`down.sh`](scripts/kind/down.sh) | 删除 `mini-ai` 本地集群，供下次重新创建。 |
 | [`common.sh`](scripts/kind/common.sh) | 提供集群参数、`kubectl` 调用封装、节点发现和容量校验。 |
 | [`jq/`](scripts/kind/jq/) | 存放节点拓扑和测试 Pod 状态的 JSON 过滤器，由 Shell 脚本调用。 |
 
-任务命名空间为 `mini-ai-tasks`，Kubernetes 上下文为 `kind-mini-ai`。kind 创建或导出 kubeconfig 时会将该上下文设为当前上下文。`up.sh` 可重复执行，并打印逻辑节点名、实际 Node 名、`Ready`、`capacity` 和 `allocatable`。
+任务命名空间为 `mini-ai-tasks`，Kubernetes 上下文为 `kind-mini-ai`。kind 创建或导出 kubeconfig 时会将该上下文设为当前上下文。`up.sh` 可重复执行，并打印逻辑节点名、实际 Node 名、`Ready`、`capacity` 和 `allocatable`。已有 `mini-ai` 集群可直接重跑 `up.sh`，在 `kube-system` 安装 `mini-ai-gpu-scheduler`。其他集群可通过 `-job-template` 指定使用 `default-scheduler` 的 Job 模板。
 
 在模拟 GPU 空闲时运行 `smoke.sh`。4 卡和 2 卡任务占满节点后，1 卡 Pod 应处于 `Unschedulable`。4 卡 Job 自然完成后，同一个 1 卡 Pod 应在 A 启动，此时 2 卡 worker 仍在 B 运行。完整运行通常需要约两分钟。使用 Docker containerd 镜像存储时，脚本按 worker 平台导出镜像再导入 kind，需要支持 `docker image save --platform` 的 Docker 客户端及 Docker API `1.48` 或更高版本。
 
@@ -108,7 +108,7 @@ curl -sS http://127.0.0.1:8080/api/overview | jq
 
 收到 `202` 时，任务已落库并等待对账，可用响应中的 `task_id` 在概览中定位任务。网络超时或收到 `502`、`503`、`504` 时，沿用原键和原参数。任务名称可以重复，提交不同任务时使用不同的键。
 
-Go 后台以两秒为周期对账，页面以两秒为周期读取概览，并在提交受理后立即刷新。worker 退出后，API 用 `phase=FINISHING` 表示等待 Job 确认结果，页面继续显示「进行中」。节点占用显示平台 Pod 的 GPU 请求数，采集失败时会标出过期或未知。
+Go 后台以两秒为周期对账，页面以两秒为周期读取概览，并在提交受理后立即刷新。worker 退出后，API 用 `phase=FINISHING` 表示等待 Job 确认结果，页面继续显示「进行中」。Job 到达终态后，如果共享快照缺少 worker 终止详情，API 会实时核对归属该 Job 的 Pod，再归档终态和已知的启动时间、退出码。节点占用显示平台 Pod 的 GPU 请求数，采集失败时会标出过期或未知。
 
 API 重启时沿用原数据库和命名空间，未终态任务会继续对账。若检测到命名空间 UID 变化，API 会记录不匹配并暂停受理新任务，重启后仍会保持暂停，直到再次验证原 UID。旧库仍可查历史，新集群请用 `-db data/new-cluster.db` 开一份库。终态任务对应的 Job（包括取消后挂起的 Job）保留到专用集群退役。
 
@@ -136,14 +136,26 @@ npm --prefix web run build
 go test -tags=integration -count=1 -v ./tests/integration
 ```
 
+只运行同机双进程验收时，在空闲的 kind 集群上执行以下命令。测试启动两个 Go API 子进程，使用独立端口并共享一份临时 SQLite 文件和任务命名空间。它核对并发同键的任务 ID 和 Job UID、参数冲突的 `409`、大小写不同的键，以及 12 个单卡任务达到 6 个运行、6 个等待时的实际 Pod 分配。接管用例先通过受限账号阻止 Job 创建或挂起，确认 A 返回 `202` 后强制结束 A，再给原先运行中的 B 恢复权限，核对 B 接管及重试返回 `200`。
+
+```bash
+go test -tags=integration -count=1 -v -run '^TestCrossInstanceRecovery$' ./tests/integration
+```
+
 页面可用同一个 4→2→1 卡流程手工验证。用 `go run ./cmd/api -duration 180` 启动 API，等 4 卡任务在 A 运行后提交 2 卡任务，等它在 B 运行后提交 1 卡任务。确认 1 卡任务排队后，在 4 卡任务上选择「提前完成」或「取消」，观察其终态及 1 卡任务在 A 启动。清空运行中的演示任务后，可重跑另一种操作。
 
 浏览器验收额外验证了首次 `202` 响应丢失的情况。页面用原键和参数重试，待提交任务出现在列表中。恢复 Job 访问权限后，同一任务进入运行并自然完成，SQLite、概览与 Kubernetes Job 的任务 ID 一致。
+
+在浏览器模拟任务操作返回可重试的 `503` 后，页面会显示重试提示。随后的概览报告同一任务进入 `CANCELING`、`CANCELED` 或 `COMPLETED` 时，任务行显示新状态并清除重试提示。
+
+工作节点故障验收使用空闲 kind 集群和临时任务库。A 掉线后，B 能继续运行新任务。A 恢复后，等待的 4 卡任务以原 Pod UID 启动。复现命令、时间线和任务标识见 [kind 工作节点掉线与恢复](docs/kind-worker-recovery.md)。
+
+GPU 装箱集成测试先通过 API 提交 2 卡任务，确认它由 `gpu-binpack` 调度到 B 并运行，再提交 4 卡任务，确认它在 A 运行。默认调度与装箱的多种提交顺序对照见 [kind GPU 装箱调度对照](docs/kind-gpu-binpacking.md)。
 
 停止两个宿主机进程后，可用 `./scripts/kind/down.sh` 移除本地 kind 集群。SQLite 文件会留在宿主机供后续查询。
 
 ## 当前里程碑
 
-应用支持提交、查询、自然完成、提前完成、取消和单实例重启恢复。跨实例故障验收与 worker 节点故障实验见 [开发阶段](design.md#6-开发阶段)。
+应用支持提交、查询、自然完成、提前完成、取消和重启恢复。已在 kind 验证同一宿主机上两个 API 进程的并发幂等、GPU 容量和故障接管。两个进程共享本地 SQLite 文件，连接同一个 kind 集群和任务命名空间，并使用相同的 worker 配置。工作节点掉线与恢复实验已完成。
 
 Codex 协助梳理 Spec、实现 API 和页面，并编写了真实 SQLite 与 kind 验收测试。复查时发现 `client-go` 自带的重试可能让一次已持久化的创建尝试包含多个写请求。Job 创建显式禁用该重试，由对账负责重新查询和发起下一次尝试。测试覆盖该行为，以及受理时序、丢失确认、同键重放和终态恢复。

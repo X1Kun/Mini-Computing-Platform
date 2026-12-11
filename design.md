@@ -51,7 +51,9 @@ flowchart TD
 
 提交时，`manager` 先把任务写入 SQLite，再创建 Job。Kubernetes 创建 Pod，调度器为它选择满足请求的节点，kubelet 启动容器。worker 到时正常退出，Job controller 写入 Job 的完成条件。Go API 将 Kubernetes 的执行结果转换成平台状态并归档到 SQLite。React 每两秒读取一次概览，操作受理后立即刷新。
 
-`manager` 使用 Kubernetes 官方 Go SDK `client-go` 调用 API Server，按任务档案中的命名空间和名称执行 `BatchV1().Jobs(namespace).Get(ctx, jobName, options)`。命名空间是 Kubernetes API 的资源作用域。同一命名空间内的同名 Job 对应同一个 API 对象位置。首版用定期查询做对账，启动时主动扫描一次，后续可在需要降低查询开销时引入 Watch。平台采用默认调度器处理资源过滤、节点选择和调度重试，页面的等待列表反映最近观察到的状态，调度顺序由 Kubernetes 决定。 [Kubernetes 对象名称](https://kubernetes.io/docs/concepts/overview/working-with-objects/names/) · [client-go Job 客户端](https://github.com/kubernetes/client-go/blob/master/kubernetes/typed/batch/v1/job.go) · [Kubernetes 调度队列](https://kubernetes.io/blog/2024/12/12/scheduler-queueinghint/)
+`manager` 使用 Kubernetes 官方 Go SDK `client-go` 调用 API Server，按任务档案中的命名空间和名称执行 `BatchV1().Jobs(namespace).Get(ctx, jobName, options)`。命名空间是 Kubernetes API 的资源作用域。同一命名空间内的同名 Job 对应同一个 API 对象位置。首版用定期查询做对账，启动时主动扫描一次，后续可在需要降低查询开销时引入 Watch。页面的等待列表反映最近观察到的状态，调度顺序由 Kubernetes 决定。 [Kubernetes 对象名称](https://kubernetes.io/docs/concepts/overview/working-with-objects/names/) · [client-go Job 客户端](https://github.com/kubernetes/client-go/blob/master/kubernetes/typed/batch/v1/job.go) · [Kubernetes 调度队列](https://kubernetes.io/blog/2024/12/12/scheduler-queueinghint/)
+
+kind 初始化会部署职责限定为 `gpu-binpack` 的第二个 `kube-scheduler`。GPU Job 模板通过 `schedulerName` 选用它。调度器沿用 Kubernetes 的优先级队列、资源过滤和调度重试，用 `NodeResourcesFit` 的 `MostAllocated` 按放入后 GPU 利用率评分。选择这个策略是为了保留单节点的整块 GPU 容量。例如两台节点空闲时，先把 2 卡任务放到 B，就能给后续 4 卡任务留出 A。其他使用 `default-scheduler` 的 Pod 继续由 kind 内置调度器处理。 [调度配置](config/kind/gpu-scheduler/scheduler.yaml) · [顺序对照实验](docs/kind-gpu-binpacking.md)
 
 ## 4. 具体设计
 
@@ -166,6 +168,7 @@ spec:
   backoffLimit: 0
   template:
     spec:
+      schedulerName: gpu-binpack
       restartPolicy: Never
       automountServiceAccountToken: false
       terminationGracePeriodSeconds: 5
@@ -213,11 +216,11 @@ spec:
 | 故障发生时 | 预期结果 |
 | --- | --- |
 | 已完成 | SQLite 中的完成时间和结果保留，节点下线后仍可查询。 |
-| 正在 A 上运行 | 失联期间保留最后观察到的执行状态，提示节点不可用；Pod 进入 `Terminating` 时提示等待节点恢复和清理。用 `docker start <node-a 的 kind 容器名>` 恢复 kubelet 后，等待 Pod 终止并观察 Job 的实际终态。只有看到 `Failed=True` 才归档 `FAILED`。首版 `backoffLimit: 0`，失败后重跑需新建任务。 |
+| 正在 A 上运行 | Job 的终态条件出现前，保留最后观察到的执行状态，节点卡片显示不可用。看到 `Failed=True` 时归档 `FAILED`。仍绑定且未进入终态的 Pod 继续计入 GPU 占用，即使任务已经归档。用 `docker start <node-a 的 kind 容器名>` 恢复 kubelet 后观察 Pod 清理。首版 `backoffLimit: 0`，失败后重跑需新建任务。 |
 | 排队申请 4 卡 | 任务档和 Job 保留，B 只有 2 卡，继续排队。A 恢复后检查 `Ready` 和 `status.allocatable["demo.example.com/gpu"]`。扩展资源缺失时，由实验初始化脚本重新登记并等待可分配量恢复到 4，再验证调度。 |
 | 故障期间新提交 1 卡 | B 有余量时可在 B 启动，验证其余节点还能服务。 |
 
-实验以实际条件为准。若 Pod 已进入 `Terminating`，记录该状态及 Job 当时的条件；节点恢复后，记录 Pod 终止和 Job 最终条件的时间。节点失联本身不触发应用侧失败归档。 [Job 终态条件](https://kubernetes.io/docs/concepts/workloads/controllers/job/#terminal-job-conditions) · [节点扩展资源](https://kubernetes.io/docs/tasks/administer-cluster/extended-resource-node/)
+实验以实际条件为准。若 Pod 已进入 `Terminating`，记录该状态、Job 当时的条件和驱逐后的 GPU 占用。节点恢复后，记录 Pod 终止和 Job 最终条件的时间。应用通过 Job 的终态条件确认失败。 [复现步骤与实测记录](docs/kind-worker-recovery.md) · [Job 终态条件](https://kubernetes.io/docs/concepts/workloads/controllers/job/#terminal-job-conditions) · [节点扩展资源](https://kubernetes.io/docs/tasks/administer-cluster/extended-resource-node/)
 
 ### 5.3 中断恢复与归档
 

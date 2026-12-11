@@ -52,6 +52,7 @@ type fakeCluster struct {
 	podsError      error
 	podLists       []string
 	beforeGetJob   func()
+	beforePods     func()
 }
 
 func newCluster() *fakeCluster {
@@ -154,6 +155,9 @@ func (f *fakeCluster) SignalCompletion(_ context.Context, podName string) error 
 }
 
 func (f *fakeCluster) Pods(_ context.Context, uid string) ([]task.Pod, error) {
+	if f.beforePods != nil {
+		f.beforePods()
+	}
 	f.mu.Lock()
 	defer f.mu.Unlock()
 	f.podLists = append(f.podLists, uid)
@@ -343,7 +347,7 @@ func TestReplayAfterUnknownSQLiteAcceptance(t *testing.T) {
 	waitTask(t, db, replayed.ID, func(t task.Task) bool { return t.JobUID != "" })
 }
 
-func TestRecoveryAcrossSQLiteAndJobCommits(t *testing.T) {
+func TestSecondManagerRecoversAcrossSQLiteAndJobCommits(t *testing.T) {
 	for _, scenario := range []struct {
 		name        string
 		afterCreate bool
@@ -352,6 +356,7 @@ func TestRecoveryAcrossSQLiteAndJobCommits(t *testing.T) {
 		{"after Job creation before confirmation", true},
 	} {
 		t.Run(scenario.name, func(t *testing.T) {
+			ctx := context.Background()
 			path := filepath.Join(t.TempDir(), "tasks.db")
 			db := open(t, path)
 			cluster := newCluster()
@@ -364,18 +369,19 @@ func TestRecoveryAcrossSQLiteAndJobCommits(t *testing.T) {
 			if (firstUID != "") != scenario.afterCreate {
 				t.Fatalf("incorrect injected failure point, preceding Job UID=%q", firstUID)
 			}
-			if err := db.Close(); err != nil {
-				t.Fatal(err)
+			row, err := db.Get(ctx, first.ID)
+			if err != nil || row.Phase != task.Submitting || row.JobUID != "" || row.CreateAttempted != scenario.afterCreate {
+				t.Fatalf("unexpected durable checkpoint: %+v, err=%v", row, err)
 			}
 
-			restartedDB := open(t, path)
-			restarted := manager(restartedDB, cluster)
-			stop := run(t, restarted)
-			confirmed := waitTask(t, restartedDB, first.ID, func(t task.Task) bool { return t.JobUID != "" })
+			secondDB := open(t, path)
+			second := manager(secondDB, cluster)
+			stop := run(t, second)
+			confirmed := waitTask(t, secondDB, first.ID, func(t task.Task) bool { return t.JobUID != "" })
 			if firstUID != "" && confirmed.JobUID != firstUID {
 				t.Fatalf("restart replaced Job %s with %s", firstUID, confirmed.JobUID)
 			}
-			if replay := responseTask(t, httpapi.New(restarted), "recovery", payload, 200); replay.ID != first.ID {
+			if replay := responseTask(t, httpapi.New(second), "recovery", payload, 200); replay.ID != first.ID {
 				t.Fatalf("restart changed id: %s", replay.ID)
 			}
 
@@ -385,12 +391,12 @@ func TestRecoveryAcrossSQLiteAndJobCommits(t *testing.T) {
 			job.Status, job.FinishedAt = task.Completed, &finish
 			cluster.jobs[job.Name] = job
 			cluster.mu.Unlock()
-			archived := waitTask(t, restartedDB, first.ID, func(t task.Task) bool { return t.Status == task.Completed })
+			archived := waitTask(t, secondDB, first.ID, func(t task.Task) bool { return t.Status == task.Completed })
 			if !archived.FinishedAt.Equal(finish) {
 				t.Fatalf("archive lost completion time: %+v", archived)
 			}
 			stop()
-			if err := restartedDB.Close(); err != nil {
+			if err := secondDB.Close(); err != nil {
 				t.Fatal(err)
 			}
 			reopened := open(t, path)

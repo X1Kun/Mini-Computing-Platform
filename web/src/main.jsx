@@ -100,7 +100,8 @@ function TaskActions({ task, refresh }) {
   const [busy, setBusy] = useState(false)
   const [feedback, setFeedback] = useState(null)
   const terminal = ['COMPLETED', 'CANCELED', 'FAILED'].includes(task.status)
-  const canCancel = !terminal && task.phase !== 'CANCELING'
+  const settled = terminal || task.phase === 'CANCELING'
+  const canCancel = !settled
   const canComplete = task.status === 'RUNNING' && !task.phase &&
     !['POD_TERMINATING', 'JOB_MISSING', 'JOB_NAME_CONFLICT'].includes(task.reason)
 
@@ -115,6 +116,7 @@ function TaskActions({ task, refresh }) {
     } catch (error) {
       setFeedback({
         error: true,
+        rejected: error.retryable === false,
         text: actionErrors[error.code] || '暂时无法确认操作结果，可以重试。',
       })
     } finally {
@@ -130,7 +132,7 @@ function TaskActions({ task, refresh }) {
         {canComplete && <button type="button" disabled={busy} onClick={() => act('complete')}>提前完成</button>}
         {canCancel && <button type="button" disabled={busy} onClick={() => act('cancel')}>取消</button>}
       </div>
-      {feedback && (feedback.error || (!terminal && task.phase !== 'CANCELING')) && (
+      {feedback && (feedback.rejected || !settled) && (
         <p className={`notice${feedback.error ? ' error' : ''}`} role="status">{feedback.text}</p>
       )}
     </>

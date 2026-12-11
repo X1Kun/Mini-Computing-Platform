@@ -8,10 +8,10 @@ import (
 	"io"
 	"os"
 	"path/filepath"
+	"slices"
 	"testing"
 	"time"
 
-	"github.com/X1Kun/Mini-Computing-Platform/internal/task"
 	authv1 "k8s.io/api/authentication/v1"
 	corev1 "k8s.io/api/core/v1"
 	rbacv1 "k8s.io/api/rbac/v1"
@@ -20,15 +20,14 @@ import (
 	"k8s.io/apimachinery/pkg/runtime"
 	"k8s.io/apimachinery/pkg/util/yaml"
 	"k8s.io/client-go/kubernetes/scheme"
-	coreclient "k8s.io/client-go/kubernetes/typed/core/v1"
 	rbacclient "k8s.io/client-go/kubernetes/typed/rbac/v1"
-	"k8s.io/client-go/rest"
 	"k8s.io/client-go/tools/clientcmd"
 	clientcmdapi "k8s.io/client-go/tools/clientcmd/api"
 )
 
-func useRestrictedAccount(t *testing.T, ctx context.Context, config *rest.Config, core coreclient.CoreV1Interface, namespace string, workers []task.Worker) string {
+func restrictedAccount(t *testing.T, ctx context.Context, fixture kindFixture, account, blockedVerb string) (string, func(context.Context) error) {
 	t.Helper()
+	config, core, namespace, workers := fixture.config, fixture.core, fixture.namespace, fixture.workers
 	rbac, err := rbacclient.NewForConfig(config)
 	if err != nil {
 		t.Fatal(err)
@@ -39,8 +38,8 @@ func useRestrictedAccount(t *testing.T, ctx context.Context, config *rest.Config
 	}
 	defer file.Close()
 	decoder := yaml.NewYAMLOrJSONDecoder(file, 4096)
-	const account = "mini-ai-api"
-	clusterRoleName := namespace + "-node-reader"
+	clusterRoleName := namespace + "-" + account
+	var restore func(context.Context) error
 	for {
 		var raw runtime.RawExtension
 		err := decoder.Decode(&raw)
@@ -56,14 +55,32 @@ func useRestrictedAccount(t *testing.T, ctx context.Context, config *rest.Config
 		}
 		switch obj := obj.(type) {
 		case *corev1.ServiceAccount:
-			obj.Namespace = namespace
+			obj.Name, obj.Namespace = account, namespace
 			_, err = core.ServiceAccounts(namespace).Create(ctx, obj, metav1.CreateOptions{})
 		case *rbacv1.Role:
-			obj.Namespace = namespace
-			_, err = rbac.Roles(namespace).Create(ctx, obj, metav1.CreateOptions{})
+			obj.Name, obj.Namespace = account, namespace
+			fullRole := obj.DeepCopy()
+			if blockedVerb != "" {
+				for i := range obj.Rules {
+					rule := &obj.Rules[i]
+					if slices.Contains(rule.Resources, "jobs") {
+						rule.Verbs = slices.DeleteFunc(rule.Verbs, func(verb string) bool { return verb == blockedVerb })
+					}
+				}
+			}
+			roles := rbac.Roles(namespace)
+			created, createErr := roles.Create(ctx, obj, metav1.CreateOptions{})
+			err = createErr
+			if err == nil && blockedVerb != "" {
+				fullRole.ResourceVersion = created.ResourceVersion
+				restore = func(ctx context.Context) error {
+					_, err := roles.Update(ctx, fullRole, metav1.UpdateOptions{})
+					return err
+				}
+			}
 		case *rbacv1.RoleBinding:
-			obj.Namespace = namespace
-			obj.Subjects[0].Namespace = namespace
+			obj.Name, obj.Namespace, obj.RoleRef.Name = account, namespace, account
+			obj.Subjects[0].Name, obj.Subjects[0].Namespace = account, namespace
 			_, err = rbac.RoleBindings(namespace).Create(ctx, obj, metav1.CreateOptions{})
 		case *rbacv1.ClusterRole:
 			obj.Name = clusterRoleName
@@ -76,7 +93,7 @@ func useRestrictedAccount(t *testing.T, ctx context.Context, config *rest.Config
 			}
 		case *rbacv1.ClusterRoleBinding:
 			obj.Name, obj.RoleRef.Name = clusterRoleName, clusterRoleName
-			obj.Subjects[0].Namespace = namespace
+			obj.Subjects[0].Name, obj.Subjects[0].Namespace = account, namespace
 			if created, createErr := rbac.ClusterRoleBindings().Create(ctx, obj, metav1.CreateOptions{}); createErr == nil {
 				cleanupRBAC(t, created, rbac.ClusterRoleBindings().Delete)
 			} else {
@@ -107,8 +124,7 @@ func useRestrictedAccount(t *testing.T, ctx context.Context, config *rest.Config
 	if err := clientcmd.WriteToFile(kubeconfig, path); err != nil {
 		t.Fatal(err)
 	}
-	t.Setenv("KUBECONFIG", path)
-	return account
+	return path, restore
 }
 
 func cleanupRBAC(t *testing.T, obj metav1.Object, delete func(context.Context, string, metav1.DeleteOptions) error) {
