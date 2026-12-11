@@ -4,7 +4,7 @@
 
 ## 复现
 
-测试环境使用 kind `v0.22.0`、Kubernetes `v1.29.2`、`kubectl v1.28.0`、Docker CLI `28.1.1` 和 Go `1.25.11`。在已有空闲集群上运行。首次准备集群和 worker 镜像的命令见 [README](../README.md#验证应用和清理)。
+测试环境使用 kind `v0.22.0`、Kubernetes `v1.29.2`、`kubectl v1.28.0`、Docker CLI `28.1.1` 和 Go `1.25.11`。在已有空闲集群上运行。首次准备集群和 worker 镜像的命令见 [README](../README.md#测试方法)。
 
 ```bash
 go test -race ./...

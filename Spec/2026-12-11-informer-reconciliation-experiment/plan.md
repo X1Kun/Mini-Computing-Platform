@@ -1,6 +1,6 @@
 # Implementation Plan for the Informer Reconciliation Experiment
 
-Build an opt-in prototype in the existing API and compare it to polling with the same binary and kind fixtures. Keep results and an adoption recommendation as the deliverable. [Requirements](requirements.md) · [Existing kind verification](../../README.md#验证应用和清理)
+Build an opt-in prototype in the existing API and compare it to polling with the same binary and kind fixtures. Keep results and an adoption recommendation as the deliverable. [Requirements](requirements.md) · [Existing kind verification](../../README.md#测试方法)
 
 ## Implementation
 
