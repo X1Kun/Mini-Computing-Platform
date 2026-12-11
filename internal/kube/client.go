@@ -3,6 +3,7 @@ package kube
 import (
 	"context"
 	"fmt"
+	"net/http"
 	"os"
 	"strconv"
 	"time"
@@ -29,12 +30,13 @@ const (
 )
 
 type Config struct {
-	Context      string
-	Namespace    string
-	WorkerNodes  []string
-	GPUResource  string
-	TemplatePath string
-	WorkerImage  string
+	Context       string
+	Namespace     string
+	WorkerNodes   []string
+	GPUResource   string
+	TemplatePath  string
+	WorkerImage   string
+	WrapTransport func(http.RoundTripper) http.RoundTripper
 }
 
 type Client struct {
@@ -57,6 +59,7 @@ func New(config Config) (*Client, error) {
 	if err != nil {
 		return nil, fmt.Errorf("load kubeconfig context %q: %w", config.Context, err)
 	}
+	restConfig.Wrap(config.WrapTransport)
 	core, err := coreclient.NewForConfig(restConfig)
 	if err != nil {
 		return nil, err
@@ -240,8 +243,8 @@ func (c *Client) Pods(ctx context.Context, jobUID string) ([]task.Pod, error) {
 	observations := make([]task.Pod, 0, len(pods.Items))
 	for i := range pods.Items {
 		pod := &pods.Items[i]
-		owner := metav1.GetControllerOf(pod)
-		if owner == nil || owner.Kind != "Job" || owner.APIVersion != "batch/v1" ||
+		owner := podJobOwner(pod)
+		if owner == nil ||
 			(jobUID != "" && string(owner.UID) != jobUID) {
 			continue
 		}
@@ -250,6 +253,14 @@ func (c *Client) Pods(ctx context.Context, jobUID string) ([]task.Pod, error) {
 		observations = append(observations, observation)
 	}
 	return observations, nil
+}
+
+func podJobOwner(pod *corev1.Pod) *metav1.OwnerReference {
+	owner := metav1.GetControllerOf(pod)
+	if owner == nil || owner.Kind != "Job" || owner.APIVersion != "batch/v1" || owner.UID == "" {
+		return nil
+	}
+	return owner
 }
 
 func podObservation(pod *corev1.Pod, gpu corev1.ResourceName) task.Pod {

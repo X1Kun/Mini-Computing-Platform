@@ -21,8 +21,12 @@ func (m *Manager) readPodSnapshot(ctx context.Context) podSnapshot {
 	if err != nil {
 		return podSnapshot{err: err}
 	}
+	return indexPods(pods, startedAt, time.Now().UTC())
+}
+
+func indexPods(pods []Pod, startedAt, observedAt time.Time) podSnapshot {
 	snapshot := podSnapshot{
-		startedAt: startedAt, observedAt: time.Now().UTC(), pods: pods,
+		startedAt: startedAt, observedAt: observedAt, pods: pods,
 		byJob: make(map[string][]Pod),
 	}
 	for _, pod := range pods {
@@ -49,11 +53,23 @@ func (m *Manager) markStale() {
 	}
 }
 
+func (m *Manager) markWatchedStale() {
+	m.snapshotMu.Lock()
+	defer m.snapshotMu.Unlock()
+	if m.snapshotFromWatch {
+		m.snapshot.State = "stale"
+	}
+}
+
 func (m *Manager) refreshSnapshot(ctx context.Context, binding Binding, sample podSnapshot) error {
 	nodes, err := m.cluster.Nodes(ctx)
 	if err != nil {
 		return err
 	}
+	return m.publishSnapshot(ctx, binding, sample, nodes, nil)
+}
+
+func (m *Manager) publishSnapshot(ctx context.Context, binding Binding, sample podSnapshot, nodes []Node, stillCurrent func() bool) error {
 	tasks, err := m.store.List(ctx, false)
 	if err != nil {
 		return err
@@ -84,7 +100,23 @@ func (m *Manager) refreshSnapshot(ctx context.Context, binding Binding, sample p
 		snapshot.Nodes = append(snapshot.Nodes, usage)
 	}
 	m.snapshotMu.Lock()
+	defer m.snapshotMu.Unlock()
+	if stillCurrent != nil {
+		if !stillCurrent() {
+			return nil
+		}
+		if m.snapshot.ObservedAt != nil && sample.observedAt.Before(*m.snapshot.ObservedAt) {
+			// A live audit may have read newer Pods before delivery through WATCH.
+			// Keep that allocation while independently refreshing the Node readings.
+			snapshot.State, snapshot.ObservedAt = m.snapshot.State, m.snapshot.ObservedAt
+			for i := range snapshot.Nodes {
+				snapshot.Nodes[i].Allocated = m.snapshot.Nodes[i].Allocated
+			}
+			m.snapshot = snapshot
+			return nil
+		}
+	}
 	m.snapshot = snapshot
-	m.snapshotMu.Unlock()
+	m.snapshotFromWatch = stillCurrent != nil
 	return nil
 }

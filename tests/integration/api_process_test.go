@@ -3,6 +3,7 @@
 package integration
 
 import (
+	"bytes"
 	"context"
 	"errors"
 	"fmt"
@@ -19,6 +20,8 @@ import (
 
 type apiProcess struct {
 	url     string
+	logPath string
+	started time.Time
 	command *exec.Cmd
 	done    chan struct{}
 	waitErr error // Read after done closes.
@@ -37,7 +40,14 @@ func buildAPI(t *testing.T) string {
 	return binary
 }
 
-func startAPI(t *testing.T, fixture kindFixture, binary, database, name, contextName, kubeconfig string) *apiProcess {
+func integrationMode() string {
+	if mode := os.Getenv("MINI_AI_TEST_RECONCILE_MODE"); mode != "" {
+		return mode
+	}
+	return "poll"
+}
+
+func startAPI(t *testing.T, fixture kindFixture, binary, database, name, contextName, kubeconfig string, extra ...string) *apiProcess {
 	t.Helper()
 	listener, err := net.Listen("tcp", "127.0.0.1:0")
 	if err != nil {
@@ -52,20 +62,22 @@ func startAPI(t *testing.T, fixture kindFixture, binary, database, name, context
 		t.Fatal(err)
 	}
 	defer output.Close()
-	cmd := exec.Command(binary,
+	args := []string{
 		"-context", contextName, "-namespace", fixture.namespace, "-db", database,
 		"-listen", address, "-job-template", filepath.Join("..", "..", "config", "kind", "gpu-job.yaml"),
 		"-node-a", fixture.workers[0].Name, "-node-b", fixture.workers[1].Name,
-		"-duration", "300",
-	)
+		"-duration", "300", "-reconcile-mode", integrationMode(),
+	}
+	cmd := exec.Command(binary, append(args, extra...)...)
 	if kubeconfig != "" {
 		cmd.Env = append(os.Environ(), "KUBECONFIG="+kubeconfig)
 	}
 	cmd.Stdout, cmd.Stderr = output, output
+	started := time.Now()
 	if err := cmd.Start(); err != nil {
 		t.Fatal(err)
 	}
-	api := &apiProcess{url: "http://" + address, command: cmd, done: make(chan struct{})}
+	api := &apiProcess{url: "http://" + address, logPath: output.Name(), started: started, command: cmd, done: make(chan struct{})}
 	go func() {
 		api.waitErr = cmd.Wait()
 		close(api.done)
@@ -115,6 +127,13 @@ func waitForLiveAPIs(t *testing.T, ctx context.Context, apis ...*apiProcess) {
 			if err != nil || overview.Cluster.State != "live" {
 				last = fmt.Sprintf("PID %d cluster=%q err=%v", api.command.Process.Pid, overview.Cluster.State, err)
 				return false, nil
+			}
+			if integrationMode() == "informer" {
+				output, err := os.ReadFile(api.logPath)
+				if err != nil || !bytes.Contains(output, []byte("informer caches current")) {
+					last = fmt.Sprintf("PID %d informer caches have not converged, err=%v", api.command.Process.Pid, err)
+					return false, nil
+				}
 			}
 		}
 		return true, nil

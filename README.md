@@ -108,7 +108,7 @@ curl -sS http://127.0.0.1:8080/api/overview | jq
 
 收到 `202` 时，任务已落库并等待对账，可用响应中的 `task_id` 在概览中定位任务。网络超时或收到 `502`、`503`、`504` 时，沿用原键和原参数。任务名称可以重复，提交不同任务时使用不同的键。
 
-Go 后台以两秒为周期对账，页面以两秒为周期读取概览，并在提交受理后立即刷新。worker 退出后，API 用 `phase=FINISHING` 表示等待 Job 确认结果，页面继续显示「进行中」。Job 到达终态后，如果共享快照缺少 worker 终止详情，API 会实时核对归属该 Job 的 Pod，再归档终态和已知的启动时间、退出码。节点占用显示平台 Pod 的 GPU 请求数，采集失败时会标出过期或未知。
+Go 后台默认以两秒为周期对账。页面以两秒为周期读取概览，并在提交受理后立即刷新。worker 退出后，API 用 `phase=FINISHING` 表示等待 Job 确认结果，页面继续显示「进行中」。Job 到达终态后，如果共享快照缺少 worker 终止详情，API 会实时核对归属该 Job 的 Pod，再归档终态和已知的启动时间、退出码。节点占用显示平台 Pod 的 GPU 请求数，采集失败时会标出过期或未知。
 
 API 重启时沿用原数据库和命名空间，未终态任务会继续对账。若检测到命名空间 UID 变化，API 会记录不匹配并暂停受理新任务，重启后仍会保持暂停，直到再次验证原 UID。旧库仍可查历史，新集群请用 `-db data/new-cluster.db` 开一份库。终态任务对应的 Job（包括取消后挂起的 Job）保留到专用集群退役。
 
@@ -151,6 +151,22 @@ go test -tags=integration -count=1 -v -run '^TestCrossInstanceRecovery$' ./tests
 工作节点故障验收使用空闲 kind 集群和临时任务库。A 掉线后，B 能继续运行新任务。A 恢复后，等待的 4 卡任务以原 Pod UID 启动。复现命令、时间线和任务标识见 [kind 工作节点掉线与恢复](docs/kind-worker-recovery.md)。
 
 GPU 装箱集成测试先通过 API 提交 2 卡任务，确认它由 `gpu-binpack` 调度到 B 并运行，再提交 4 卡任务，确认它在 A 运行。默认调度与装箱的多种提交顺序对照见 [kind GPU 装箱调度对照](docs/kind-gpu-binpacking.md)。
+
+### Informer 对账实验
+
+API 默认使用 `-reconcile-mode poll`。在宿主机运行 `go run ./cmd/api -reconcile-mode informer` 可试用基于 Job 和 Pod 事件的对账。两种模式可沿用同一份 SQLite 文件。受限账号使用当前的 `config/kind/api-rbac.yaml`，其中任务命名空间内的 Job 和 Pod 允许 `list`、`watch`。Informer 模式每两秒检查命名空间和节点，并在启动及运行期间每 30 秒用实时读取核对任务。可选参数 `-kube-request-log` 将 Kubernetes 读取和 Watch 连接尝试写到一个新建的本地 JSON Lines 文件。
+
+在空闲的 kind 集群上运行候选模式验收及三组配对试验。
+
+```bash
+MINI_AI_TEST_RECONCILE_MODE=informer go test -tags=integration -count=1 -v ./tests/integration
+MINI_AI_COMPARE_RECONCILERS=1 go test -tags=integration -timeout=30m -count=1 -v \
+  -run '^TestInformerComparison$' ./tests/integration
+```
+
+配对试验每轮运行一个 API 进程并使用独立的临时命名空间。提交 12 个单卡任务，待 6 个运行、6 个排队后采集一分钟，然后依次完成或取消 4 个任务，测量 Kubernetes 变化到 API 概览可见之间的延迟。试验过程、结果和采用建议见 [Informer 对账对照](docs/kind-informer-reconciliation.md)。
+
+### 清理
 
 停止两个宿主机进程后，可用 `./scripts/kind/down.sh` 移除本地 kind 集群。SQLite 文件会留在宿主机供后续查询。
 

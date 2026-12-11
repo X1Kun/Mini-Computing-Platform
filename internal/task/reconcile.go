@@ -12,6 +12,8 @@ var errObservationDeferred = errors.New("task observation deferred")
 type reconciliationRound struct {
 	pods         podSnapshot
 	terminalJobs []terminalObservation
+	watch        *WatchSnapshot
+	stillCurrent func() bool
 }
 
 func (m *Manager) reconcileAcceptedTask(ctx context.Context, saved Task) Task {
@@ -47,6 +49,9 @@ func (m *Manager) reconcileTask(ctx context.Context, id string, round *reconcili
 			continue
 		}
 
+		if round != nil && round.stillCurrent != nil && !round.stillCurrent() {
+			return t, errObservationChanged
+		}
 		updated, err := m.store.Update(ctx, t)
 		if err != nil {
 			return t, err
@@ -54,6 +59,9 @@ func (m *Manager) reconcileTask(ctx context.Context, id string, round *reconcili
 		if updated {
 			t.Version++
 			return t, nil
+		}
+		if round != nil && round.watch != nil {
+			return t, errObservationChanged
 		}
 	}
 	return Task{}, ctx.Err()
@@ -64,6 +72,13 @@ func (m *Manager) reconcileJob(ctx context.Context, t *Task, round *reconciliati
 	if t.CancelRequestedAt != nil {
 		return m.reconcileCancellation(ctx, t)
 	}
+	if round != nil && round.watch != nil {
+		return m.reconcileWatchedJob(ctx, t, round)
+	}
+	return m.reconcileLiveJob(ctx, t, round)
+}
+
+func (m *Manager) reconcileLiveJob(ctx context.Context, t *Task, round *reconciliationRound) (bool, error) {
 	job, err := m.cluster.GetJob(ctx, t.JobName)
 	switch {
 	case err == nil:

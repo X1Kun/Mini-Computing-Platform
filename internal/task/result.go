@@ -11,13 +11,23 @@ type terminalObservation struct {
 	job    Job
 	node   string
 	worker *Pod
+	at     time.Time
 }
 
 func (m *Manager) reconcileJobResult(ctx context.Context, t *Task, job Job, round *reconciliationRound) (bool, error) {
 	result := terminalObservation{task: *t, job: job}
-	if round != nil && round.pods.err == nil &&
-		(t.ObservedAt == nil || !t.ObservedAt.After(round.pods.startedAt)) {
-		result.observePods(round.pods.byJob[job.UID])
+	if round != nil && round.pods.err == nil {
+		podAt := round.pods.startedAt
+		if round.watch != nil {
+			podAt = round.watch.podTime(job.UID)
+			result.at = round.watch.Jobs[job.Name].At
+			if podAt.After(result.at) {
+				result.at = podAt
+			}
+		}
+		if t.ObservedAt == nil || !t.ObservedAt.After(podAt) {
+			result.observePods(round.pods.byJob[job.UID])
+		}
 	}
 	if result.worker == nil || result.worker.StartedAt == nil || !exitMatchesJob(result.worker, job) {
 		if round != nil {
@@ -40,9 +50,9 @@ func (m *Manager) reconcileJobResult(ctx context.Context, t *Task, job Job, roun
 	return true, nil
 }
 
-func (m *Manager) archiveTerminalJobs(ctx context.Context, results []terminalObservation, canReadPods bool) {
+func (m *Manager) archiveTerminalJobs(ctx context.Context, results []terminalObservation, canReadPods bool, stillCurrent func() bool) (retry []string) {
 	if len(results) == 0 {
-		return
+		return nil
 	}
 	var fresh podSnapshot
 	if canReadPods {
@@ -51,15 +61,23 @@ func (m *Manager) archiveTerminalJobs(ctx context.Context, results []terminalObs
 		cancel()
 	}
 	for _, result := range results {
+		if stillCurrent != nil && !stillCurrent() {
+			retry = append(retry, result.task.ID)
+			continue
+		}
 		result.observePods(fresh.byJob[result.job.UID])
 		write, cancel := context.WithTimeout(ctx, clusterTimeout)
 		// A competing row update takes precedence. The next round re-reads the task.
-		_, err := m.store.Update(write, result.archivedTask())
+		updated, err := m.store.Update(write, result.archivedTask())
 		cancel()
+		if err != nil || !updated {
+			retry = append(retry, result.task.ID)
+		}
 		if err != nil && ctx.Err() == nil {
 			slog.Warn("terminal Job archival deferred", "task_id", result.task.ID, "error", err)
 		}
 	}
+	return retry
 }
 
 func (r *terminalObservation) observePods(pods []Pod) {
@@ -105,7 +123,10 @@ func (r terminalObservation) archivedTask() Task {
 		message = job.Message
 	}
 
-	now := time.Now().UTC()
+	now := r.at
+	if now.IsZero() {
+		now = time.Now().UTC()
+	}
 	t.Status, t.Phase, t.Reason, t.Message = job.Status, "", reason, message
 	t.ObservedAt, t.FinishedAt = &now, job.FinishedAt
 	if t.FinishedAt == nil {
