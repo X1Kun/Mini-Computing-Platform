@@ -1,0 +1,86 @@
+apiVersion: v1
+kind: ServiceAccount
+metadata:
+  name: mini-ai-gpu-scheduler
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: ClusterRoleBinding
+metadata:
+  name: mini-ai-gpu-scheduler
+roleRef:
+  apiGroup: rbac.authorization.k8s.io
+  kind: ClusterRole
+  name: system:kube-scheduler
+subjects:
+  - kind: ServiceAccount
+    name: mini-ai-gpu-scheduler
+    namespace: kube-system
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: ClusterRoleBinding
+metadata:
+  name: mini-ai-gpu-scheduler-volumes
+roleRef:
+  apiGroup: rbac.authorization.k8s.io
+  kind: ClusterRole
+  name: system:volume-scheduler
+subjects:
+  - kind: ServiceAccount
+    name: mini-ai-gpu-scheduler
+    namespace: kube-system
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: RoleBinding
+metadata:
+  name: mini-ai-gpu-scheduler-auth-reader
+roleRef:
+  apiGroup: rbac.authorization.k8s.io
+  kind: Role
+  name: extension-apiserver-authentication-reader
+subjects:
+  - kind: ServiceAccount
+    name: mini-ai-gpu-scheduler
+    namespace: kube-system
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: mini-ai-gpu-scheduler
+spec:
+  replicas: 1
+  strategy:
+    type: Recreate
+  selector:
+    matchLabels:
+      app.kubernetes.io/name: mini-ai-gpu-scheduler
+  template:
+    metadata:
+      labels:
+        app.kubernetes.io/name: mini-ai-gpu-scheduler
+    spec:
+      serviceAccountName: mini-ai-gpu-scheduler
+      nodeSelector:
+        node-role.kubernetes.io/control-plane: ""
+      tolerations:
+        - key: node-role.kubernetes.io/control-plane
+          operator: Exists
+          effect: NoSchedule
+      containers:
+        - name: scheduler
+          image: registry.k8s.io/kube-scheduler:v1.29.2
+          imagePullPolicy: IfNotPresent
+          command: ["kube-scheduler", "--config=/etc/mini-ai-scheduler/scheduler.yaml"]
+          readinessProbe:
+            httpGet:
+              path: /healthz
+              port: 10259
+              scheme: HTTPS
+            periodSeconds: 2
+          volumeMounts:
+            - name: config
+              mountPath: /etc/mini-ai-scheduler
+              readOnly: true
+      volumes:
+        - name: config
+          configMap:
+            name: mini-ai-gpu-scheduler-config

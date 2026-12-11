@@ -7,7 +7,12 @@ import (
 	"time"
 )
 
-var errPodObservationDeferred = errors.New("shared Pod observation unavailable or older than task state")
+var errObservationDeferred = errors.New("task observation deferred")
+
+type reconciliationRound struct {
+	pods         podSnapshot
+	terminalJobs []terminalObservation
+}
 
 func (m *Manager) reconcileAcceptedTask(ctx context.Context, saved Task) Task {
 	attempt, cancel := context.WithTimeout(ctx, immediateTimeout)
@@ -24,15 +29,15 @@ func (m *Manager) reconcileAcceptedTask(ctx context.Context, saved Task) Task {
 	return saved
 }
 
-func (m *Manager) reconcileTask(ctx context.Context, id string, snapshot *podSnapshot) (Task, error) {
+func (m *Manager) reconcileTask(ctx context.Context, id string, round *reconciliationRound) (Task, error) {
 	for ctx.Err() == nil {
 		t, err := m.store.Get(ctx, id)
 		if err != nil || t.Status.Terminal() {
 			return t, err
 		}
 
-		readyToSave, err := m.reconcileJob(ctx, &t, snapshot)
-		if errors.Is(err, errPodObservationDeferred) {
+		readyToSave, err := m.reconcileJob(ctx, &t, round)
+		if errors.Is(err, errObservationDeferred) {
 			return t, nil
 		}
 		if err != nil {
@@ -55,25 +60,25 @@ func (m *Manager) reconcileTask(ctx context.Context, id string, snapshot *podSna
 }
 
 // A false result without an error asks the caller to reload a changed task.
-func (m *Manager) reconcileJob(ctx context.Context, t *Task, snapshot *podSnapshot) (readyToSave bool, err error) {
+func (m *Manager) reconcileJob(ctx context.Context, t *Task, round *reconciliationRound) (readyToSave bool, err error) {
 	if t.CancelRequestedAt != nil {
 		return m.reconcileCancellation(ctx, t)
 	}
 	job, err := m.cluster.GetJob(ctx, t.JobName)
 	switch {
 	case err == nil:
-		return m.observeExistingJob(ctx, t, job, snapshot)
+		return m.observeExistingJob(ctx, t, job, round)
 	case !errors.Is(err, ErrJobNotFound):
 		return false, err
 	case t.JobUID != "":
 		t.Reason, t.Message = "JOB_MISSING", "The previously confirmed Job could not be found."
 		return true, nil
 	default:
-		return m.createUnconfirmedJob(ctx, t)
+		return m.createUnconfirmedJob(ctx, t, round)
 	}
 }
 
-func (m *Manager) observeExistingJob(ctx context.Context, t *Task, job Job, snapshot *podSnapshot) (bool, error) {
+func (m *Manager) observeExistingJob(ctx context.Context, t *Task, job Job, round *reconciliationRound) (bool, error) {
 	if !ownsJob(*t, job) {
 		markJobConflict(t)
 		return true, nil
@@ -86,31 +91,32 @@ func (m *Manager) observeExistingJob(ctx context.Context, t *Task, job Job, snap
 		}
 	}
 
-	pods, observedAt, err := m.podsForObservation(ctx, *t, job, snapshot)
-	if err != nil && !job.Status.Terminal() {
+	if job.Status.Terminal() {
+		return m.reconcileJobResult(ctx, t, job, round)
+	}
+	pods, observedAt, err := m.podsForObservation(ctx, *t, job, round)
+	if err != nil {
 		return false, err
 	}
 	observe(t, job, pods, observedAt)
 	return true, nil
 }
 
-func (m *Manager) podsForObservation(ctx context.Context, t Task, job Job, snapshot *podSnapshot) ([]Pod, time.Time, error) {
-	if snapshot == nil {
+func (m *Manager) podsForObservation(ctx context.Context, t Task, job Job, round *reconciliationRound) ([]Pod, time.Time, error) {
+	if round == nil {
 		pods, err := m.cluster.Pods(ctx, job.UID)
 		return pods, time.Now().UTC(), err
 	}
+	snapshot := &round.pods
 	// An immediate action or another instance can store a newer observation
 	// while this round is collecting its Pods.
 	if snapshot.err != nil || (t.ObservedAt != nil && t.ObservedAt.After(snapshot.startedAt)) {
-		return nil, time.Now().UTC(), errPodObservationDeferred
-	}
-	if job.Status.Terminal() {
-		return snapshot.byJob[job.UID], time.Now().UTC(), nil
+		return nil, time.Now().UTC(), errObservationDeferred
 	}
 	return snapshot.byJob[job.UID], snapshot.observedAt, nil
 }
 
-func (m *Manager) createUnconfirmedJob(ctx context.Context, t *Task) (bool, error) {
+func (m *Manager) createUnconfirmedJob(ctx context.Context, t *Task, round *reconciliationRound) (bool, error) {
 	if _, err := m.verifyCluster(ctx, clusterTimeout); err != nil {
 		return false, err
 	}
@@ -148,6 +154,9 @@ func (m *Manager) createUnconfirmedJob(ctx context.Context, t *Task) (bool, erro
 
 	now := time.Now().UTC()
 	t.JobUID, t.JobConfirmedAt = job.UID, &now
+	if job.Status.Terminal() {
+		return m.reconcileJobResult(ctx, t, job, round)
+	}
 	observe(t, job, nil, now)
 	return true, nil
 }
@@ -203,10 +212,7 @@ func observe(t *Task, job Job, pods []Pod, now time.Time) {
 		t.ExitCode = pod.ExitCode
 		switch rank {
 		case 1:
-			t.Status = Running
-			if !job.Status.Terminal() {
-				t.Phase = Finishing
-			}
+			t.Status, t.Phase = Running, Finishing
 		case 3:
 			t.Phase = Starting
 		case 4:
@@ -216,20 +222,7 @@ func observe(t *Task, job Job, pods []Pod, now time.Time) {
 			t.Reason = "POD_TERMINATING"
 		}
 	}
-	if bestRank == 0 && wasFinishing && !job.Status.Terminal() {
+	if bestRank == 0 && wasFinishing {
 		t.Status, t.Phase = Running, Finishing
-	}
-	if job.Status.Terminal() {
-		t.Status, t.Phase = job.Status, ""
-		if job.Reason != "" {
-			t.Reason = job.Reason
-		}
-		if job.Message != "" {
-			t.Message = job.Message
-		}
-		t.FinishedAt = job.FinishedAt
-		if t.FinishedAt == nil {
-			t.FinishedAt = &now
-		}
 	}
 }

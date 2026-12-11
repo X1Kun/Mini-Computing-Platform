@@ -13,7 +13,6 @@ import (
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	"k8s.io/apimachinery/pkg/api/resource"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
-	"k8s.io/apimachinery/pkg/labels"
 	"k8s.io/apimachinery/pkg/util/yaml"
 	batchclient "k8s.io/client-go/kubernetes/typed/batch/v1"
 	coreclient "k8s.io/client-go/kubernetes/typed/core/v1"
@@ -24,6 +23,7 @@ import (
 const (
 	TaskAnnotation  = "demo.example.com/task-id"
 	defaultResource = corev1.ResourceName("demo.example.com/gpu")
+	gpuScheduler    = "gpu-binpack"
 	workerName      = "worker"
 	durationEnv     = "SIM_DURATION_SECONDS"
 )
@@ -87,9 +87,13 @@ func loadTemplate(path string) (*batchv1.Job, error) {
 		job.Spec.BackoffLimit == nil || *job.Spec.BackoffLimit != 0 ||
 		job.Spec.TTLSecondsAfterFinished != nil || (job.Spec.Suspend != nil && *job.Spec.Suspend) ||
 		pod.RestartPolicy != corev1.RestartPolicyNever || pod.NodeName != "" ||
-		(pod.SchedulerName != "" && pod.SchedulerName != corev1.DefaultSchedulerName) ||
 		len(pod.Containers) != 1 || pod.Containers[0].Name != workerName {
 		return nil, fmt.Errorf("Job template must describe one naturally completing worker, with no retries, TTL, suspension or preassigned node")
+	}
+	switch pod.SchedulerName {
+	case "", corev1.DefaultSchedulerName, gpuScheduler:
+	default:
+		return nil, fmt.Errorf("unsupported Job template scheduler %q", pod.SchedulerName)
 	}
 	return &job, nil
 }
@@ -228,11 +232,8 @@ func jobObservation(job *batchv1.Job) task.Job {
 }
 
 func (c *Client) Pods(ctx context.Context, jobUID string) ([]task.Pod, error) {
-	options := metav1.ListOptions{}
-	if jobUID != "" {
-		options.LabelSelector = labels.Set{batchv1.ControllerUidLabel: jobUID}.AsSelector().String()
-	}
-	pods, err := c.core.Pods(c.config.Namespace).List(ctx, options)
+	// Jobs with manual selectors can own Pods without the default controller UID label.
+	pods, err := c.core.Pods(c.config.Namespace).List(ctx, metav1.ListOptions{})
 	if err != nil {
 		return nil, err
 	}

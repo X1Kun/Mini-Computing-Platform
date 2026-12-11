@@ -8,6 +8,7 @@ spec:
   backoffLimit: 0
   template:
     spec:
+      schedulerName: gpu-binpack
       restartPolicy: Never
       automountServiceAccountToken: false
       terminationGracePeriodSeconds: 5
